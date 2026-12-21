@@ -75,6 +75,7 @@ class ServerTest(unittest.TestCase):
             c.execute('DELETE FROM comments')
             c.execute('DELETE FROM participants')
             c.execute('DELETE FROM reports')
+            c.execute('DELETE FROM moderation_audit')
             c.execute('DELETE FROM rate_events')
             c.execute('DELETE FROM dares')
         server.ADMIN_TOKEN = ''
@@ -85,7 +86,9 @@ class ServerTest(unittest.TestCase):
         self.assertIn(b'/app.js', html)
         self.assertIn(b'/style.css', html)
         self.assertIn('frame-ancestors \'none\'', headers['Content-Security-Policy'])
-        self.assertNotIn("script-src 'self' 'unsafe-inline'", headers['Content-Security-Policy'])
+        self.assertIn("script-src 'self' https://unpkg.com", headers['Content-Security-Policy'])
+        self.assertNotIn("style-src 'self' 'unsafe-inline'", headers['Content-Security-Policy'])
+        self.assertIn("style-src-attr 'unsafe-inline'", headers['Content-Security-Policy'])
         status, js, headers = request('GET', '/app.js')
         self.assertEqual(status, 200)
         self.assertIn(b"/api/dares", js)
@@ -131,14 +134,20 @@ class ServerTest(unittest.TestCase):
         cookie = fresh_cookie()
         dare = make_dare(cookie)
         self.assertEqual(request('GET', '/api/admin/queue')[0], 503)
+        self.assertEqual(request('POST', '/api/admin/audit', {}, token='unused')[0], 503)
         token = 'test-admin-token-that-is-not-production'
         server.ADMIN_TOKEN = token
         self.assertEqual(request('GET', '/api/admin/queue', token='wrong')[0], 401)
         self.assertEqual(request('GET', '/api/admin/queue', token=token)[1]['dares'][0]['id'], dare)
         self.assertEqual(request('POST', f'/api/admin/dare/{dare}/approve', {}, token=token)[0], 200)
+        self.assertEqual(request('POST', f'/api/admin/dare/{dare}/approve', {}, token=token)[0], 409)
         self.assertEqual(len(request('GET', '/api/dares')[1]), 1)
         self.assertEqual(request('POST', f'/api/admin/dare/{dare}/hide', {}, token=token)[0], 200)
         self.assertEqual(request('GET', '/api/dares')[1], [])
+        audit = request('GET', '/api/admin/audit', token=token)[1]
+        self.assertEqual([(x['action'], x['from_status'], x['to_status']) for x in audit], [
+            ('hide', 'approved', 'hidden'), ('approve', 'pending', 'approved')])
+        self.assertTrue(all(x['actor'] == 'admin' for x in audit))
 
     def test_reports_visible_to_moderator(self):
         cookie = fresh_cookie(); dare = make_dare(cookie); approve_dare(dare)

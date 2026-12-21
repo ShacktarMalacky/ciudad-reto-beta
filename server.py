@@ -62,6 +62,11 @@ def init():
           id INTEGER PRIMARY KEY, uid TEXT NOT NULL, action TEXT NOT NULL, created INTEGER NOT NULL
         );
         CREATE INDEX IF NOT EXISTS rate_events_lookup ON rate_events(uid,action,created);
+        CREATE TABLE IF NOT EXISTS moderation_audit(
+          id INTEGER PRIMARY KEY, object_type TEXT NOT NULL, object_id INTEGER NOT NULL,
+          action TEXT NOT NULL, from_status TEXT NOT NULL, to_status TEXT NOT NULL,
+          actor TEXT NOT NULL DEFAULT 'admin', created INTEGER NOT NULL
+        );
         ''')
         # Upgrade the earlier prototype without losing its local test data.
         for table in ('dares', 'comments'):
@@ -117,7 +122,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('X-Frame-Options', 'DENY')
         self.send_header('Referrer-Policy', 'strict-origin-when-cross-origin')
         self.send_header('Permissions-Policy', 'camera=(), microphone=(), geolocation=(self)')
-        self.send_header('Content-Security-Policy', "default-src 'self'; script-src 'self' https://unpkg.com; style-src 'self' 'unsafe-inline' https://unpkg.com; img-src 'self' data: https://tile.openstreetmap.org; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'")
+        self.send_header('Content-Security-Policy', "default-src 'self'; script-src 'self' https://unpkg.com; style-src 'self' https://unpkg.com; style-src-attr 'unsafe-inline'; img-src 'self' data: https://tile.openstreetmap.org; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'")
         self.send_header('Cache-Control', 'no-store')
         if os.getenv('COOKIE_SECURE') == '1':
             self.send_header('Strict-Transport-Security', 'max-age=31536000')
@@ -171,11 +176,15 @@ class Handler(BaseHTTPRequestHandler):
                 rows = c.execute('''SELECT text,created FROM comments
                   WHERE dare_id=? AND status='approved' ORDER BY id DESC LIMIT 50''', (int(match[1]),)).fetchall()
             return self.send(200, [dict(r) for r in rows])
-        if path == '/api/admin/queue':
+        if path in ('/api/admin/queue', '/api/admin/audit'):
             ok, result = self.admin_ok()
             if not ok:
                 return result
             with connect() as c:
+                if path == '/api/admin/audit':
+                    rows = c.execute('''SELECT object_type,object_id,action,from_status,to_status,actor,created
+                      FROM moderation_audit ORDER BY id DESC LIMIT 100''').fetchall()
+                    return self.send(200, [dict(x) for x in rows])
                 dares = c.execute("SELECT id,title,description,location,latitude,longitude,capacity,created FROM dares WHERE status='pending' ORDER BY id LIMIT 100").fetchall()
                 comments = c.execute("SELECT id,dare_id,text,created FROM comments WHERE status='pending' ORDER BY id LIMIT 100").fetchall()
                 reports = c.execute("SELECT id,dare_id,reason,created FROM reports WHERE status='open' ORDER BY id LIMIT 100").fetchall()
@@ -218,24 +227,33 @@ class Handler(BaseHTTPRequestHandler):
 
         path = urlsplit(self.path).path
         admin_match = re.fullmatch(r'/api/admin/(dare|comment|report)/(\d+)/(approve|reject|hide|resolve)', path)
-        if path == '/api/admin/queue' or admin_match:
+        if path in ('/api/admin/queue', '/api/admin/audit') or admin_match:
             ok, result = self.admin_ok()
             if not ok:
                 return result
-            if path == '/api/admin/queue':
-                return self.send(405, {'error': 'Use GET for the moderation queue'})
+            if path in ('/api/admin/queue', '/api/admin/audit'):
+                return self.send(405, {'error': 'Use GET for this moderation endpoint'})
             kind, object_id, action = admin_match.group(1), int(admin_match.group(2)), admin_match.group(3)
-            statuses = {'dare': {'approve': 'approved', 'reject': 'rejected', 'hide': 'hidden'},
-                        'comment': {'approve': 'approved', 'reject': 'rejected'},
-                        'report': {'resolve': 'resolved'}}
-            if action not in statuses[kind]:
+            transitions = {
+                'dare': {'approve': ('pending', 'approved'), 'reject': ('pending', 'rejected'), 'hide': ('approved', 'hidden')},
+                'comment': {'approve': ('pending', 'approved'), 'reject': ('pending', 'rejected')},
+                'report': {'resolve': ('open', 'resolved')},
+            }
+            if action not in transitions[kind]:
                 return self.send(404, {'error': 'Not found'})
             table = {'dare': 'dares', 'comment': 'comments', 'report': 'reports'}[kind]
+            old_status, new_status = transitions[kind][action]
             with connect() as c:
-                cur = c.execute(f'UPDATE {table} SET status=? WHERE id=?', (statuses[kind][action], object_id))
-            if cur.rowcount == 0:
-                return self.send(404, {'error': 'Not found'})
-            return self.send(200, {'ok': True, 'status': statuses[kind][action]})
+                c.execute('BEGIN IMMEDIATE')
+                current = c.execute(f'SELECT status FROM {table} WHERE id=?', (object_id,)).fetchone()
+                if not current:
+                    return self.send(404, {'error': 'Not found'})
+                if current['status'] != old_status:
+                    return self.send(409, {'error': 'Invalid moderation state transition'})
+                c.execute(f'UPDATE {table} SET status=? WHERE id=?', (new_status, object_id))
+                c.execute('''INSERT INTO moderation_audit(object_type,object_id,action,from_status,to_status,actor,created)
+                  VALUES(?,?,?,?,?,'admin',?)''', (kind, object_id, action, old_status, new_status, int(time.time())))
+            return self.send(200, {'ok': True, 'status': new_status})
 
         uid, cookie = self.visitor()
         now = int(time.time())
