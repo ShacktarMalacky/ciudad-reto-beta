@@ -1,12 +1,15 @@
 """Handler-level tests. Run: python3 -m unittest discover -s tests -v"""
+import base64
 import concurrent.futures
 import hashlib
+import io
 import importlib.util
 import io
 import json
 import os
 import tempfile
 import unittest
+from PIL import Image
 from contextlib import contextmanager
 from email.message import Message
 from pathlib import Path
@@ -14,6 +17,7 @@ from unittest.mock import patch
 
 TMP = tempfile.TemporaryDirectory()
 os.environ['DATABASE_PATH'] = str(Path(TMP.name) / 'test.db')
+os.environ['MEDIA_DIR'] = str(Path(TMP.name) / 'media')
 os.environ['SESSION_SECRET'] = 'test-key-only-not-production'
 os.environ.pop('ADMIN_TOKEN', None)
 SPEC = importlib.util.spec_from_file_location('city_server', Path(__file__).resolve().parents[1] / 'server.py')
@@ -84,6 +88,13 @@ def make_dare(cookie, capacity=2):
     return data['id']
 
 
+def image_payload(color=(220, 40, 30), format='PNG', size=(32, 24), exif=None):
+    image = Image.new('RGB', size, color)
+    output = io.BytesIO()
+    image.save(output, format=format, exif=exif or b'')
+    return base64.b64encode(output.getvalue()).decode()
+
+
 def approve_dare(dare_id):
     with server.connect() as c:
         c.execute("UPDATE dares SET status='approved' WHERE id=?", (dare_id,))
@@ -95,6 +106,7 @@ class ServerTest(unittest.TestCase):
             c.execute('DELETE FROM comments')
             c.execute('DELETE FROM participants')
             c.execute('DELETE FROM reports')
+            c.execute('DELETE FROM media')
             c.execute('DELETE FROM moderation_audit')
             c.execute('DELETE FROM beta_grants')
             c.execute('DELETE FROM beta_invites')
@@ -217,6 +229,68 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(results.count(200), 2); self.assertEqual(results.count(409), 6)
         public = request('GET','/api/dares',cookie=cookies[0])[1][0]
         self.assertEqual(public['latitude'],31.612); self.assertEqual(public['longitude'],-106.425)
+
+    def test_image_upload_is_private_sanitized_and_manual_reviewed(self):
+        cookie = fresh_cookie(); dare = make_dare(cookie)
+        exif = Image.Exif(); exif[270] = 'private camera location note'
+        payload = {'image': image_payload(format='JPEG', exif=exif), 'alt_text': 'Una pelota roja en el parque', 'photo_rules_accepted': True}
+        missing_consent = {'image': image_payload(), 'alt_text':'Una imagen'}
+        self.assertEqual(request('POST', f'/api/dares/{dare}/media', missing_consent, cookie)[0], 400)
+        too_large = {'image':base64.b64encode(b'x'*(server.MAX_IMAGE_BYTES+1)).decode(),'alt_text':'Archivo grande','photo_rules_accepted':True}
+        self.assertEqual(request('POST', f'/api/dares/{dare}/media', too_large, cookie)[0], 400)
+        status, result, _ = request('POST', f'/api/dares/{dare}/media', payload, cookie)
+        self.assertEqual(status, 201, result)
+        self.assertEqual(result['status'], 'pending_review')
+        self.assertEqual(request('GET', f"/media/{result['id']}")[0], 404)
+        server.ADMIN_TOKEN = ADMIN
+        queue = request('GET', '/api/admin/queue', token=ADMIN)[1]
+        self.assertEqual(queue['images'][0]['alt_text'], payload['alt_text'])
+        self.assertEqual(request('GET', f"/api/admin/media/{result['id']}")[0], 401)
+        status, private_bytes, headers = request('GET', f"/api/admin/media/{result['id']}", token=ADMIN)
+        self.assertEqual(status, 200); self.assertEqual(headers['Content-Type'], 'image/webp')
+        decoded = Image.open(io.BytesIO(private_bytes))
+        self.assertEqual(decoded.format, 'WEBP'); self.assertEqual(decoded.size, (32, 24))
+        self.assertEqual(len(decoded.getexif()), 0)
+        self.assertEqual(request('POST', f'/api/admin/media/{result["id"]}/approve', {}, token=ADMIN)[0], 200)
+        self.assertEqual(request('GET', f"/media/{result['id']}")[0], 404)  # parent challenge is still pending
+        approve_dare(dare)
+        status, public_bytes, _ = request('GET', f"/media/{result['id']}")
+        self.assertEqual(status, 200); self.assertEqual(public_bytes, private_bytes)
+        listing = request('GET', '/api/dares', cookie=cookie)[1]
+        self.assertEqual(listing[0]['images'][0]['id'], result['id'])
+        self.assertEqual(listing[0]['images'][0]['alt_text'], payload['alt_text'])
+        self.assertEqual(request('POST', f'/api/admin/dare/{dare}/hide', {}, token=ADMIN)[0], 200)
+        self.assertEqual(request('GET', f"/media/{result['id']}")[0], 404)
+        with server.connect() as c:file_key=c.execute('SELECT file_key FROM media WHERE id=?',(result['id'],)).fetchone()['file_key']
+        self.assertEqual(request('POST', f'/api/admin/media/{result["id"]}/hide', {}, token=ADMIN)[0], 200)
+        self.assertFalse(server.media_path(file_key).exists())
+
+    def test_image_upload_owner_type_limits_and_rejection_cleanup(self):
+        owner, other = fresh_cookie(), fresh_cookie()
+        dare = make_dare(owner)
+        self.assertEqual(grant_beta(other)[0], 200)
+        payload = {'image': image_payload(), 'alt_text': 'Foto del parque', 'photo_rules_accepted': True}
+        self.assertEqual(request('POST', f'/api/dares/{dare}/media', payload, other)[0], 404)
+        self.assertEqual(request('POST', f'/api/dares/{dare}/media', {'image':base64.b64encode(b'<svg/>').decode(),'alt_text':'SVG'}, owner)[0], 400)
+        ids=[]
+        for _ in range(3):
+            status, result, _ = request('POST', f'/api/dares/{dare}/media', payload, owner)
+            self.assertEqual(status, 201, result); ids.append(result['id'])
+        self.assertEqual(request('POST', f'/api/dares/{dare}/media', payload, owner)[0], 409)
+        server.ADMIN_TOKEN=ADMIN
+        with server.connect() as c:file_key=c.execute('SELECT file_key FROM media WHERE id=?',(ids[0],)).fetchone()['file_key']
+        self.assertEqual(request('POST', f'/api/admin/media/{ids[0]}/reject', {}, token=ADMIN)[0], 200)
+        self.assertFalse(server.media_path(file_key).exists())
+        self.assertEqual(request('GET', f'/api/admin/media/{ids[0]}', token=ADMIN)[0], 404)
+
+    def test_production_requires_persistent_media_directory_setting(self):
+        with patch.object(server, 'PRODUCTION', True), patch.object(server, 'SECRET', 's'*48), patch.object(server, 'ADMIN_TOKEN', 'a'*48), patch.dict(os.environ, {'COOKIE_SECURE':'1'}, clear=False):
+            os.environ.pop('MEDIA_DIR', None)
+            with self.assertRaises(SystemExit): server.validate_config()
+            with patch.dict(os.environ, {'MEDIA_DIR':str(Path(TMP.name)/'persist-media')}):
+                server.validate_config()
+            with patch.dict(os.environ, {'MEDIA_DIR':str(server.ROOT/'static')}), patch.object(server,'MEDIA_DIR',server.ROOT/'static'):
+                with self.assertRaises(SystemExit): server.validate_config()
 
     def test_reports_visible_to_moderator(self):
         cookie = fresh_cookie(); dare=make_dare(cookie); approve_dare(dare)

@@ -1,5 +1,7 @@
 """Ciudad Reto prototype: moderated, anonymous closed-beta foundation."""
+import base64
 import hashlib
+import io
 import hmac
 import json
 import math
@@ -12,16 +14,26 @@ from contextlib import contextmanager
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from PIL import Image, ImageOps, UnidentifiedImageError
 from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parent
 DB = os.getenv('DATABASE_PATH', str(ROOT / 'retos.db'))
+MEDIA_DIR = Path(os.getenv('MEDIA_DIR', str(ROOT / 'private_media'))).resolve()
 SECRET = os.getenv('SESSION_SECRET', 'development-only-do-not-expose')
 ADMIN_TOKEN = os.getenv('ADMIN_TOKEN', '')
 PRODUCTION = os.getenv('APP_ENV', '').lower() == 'production'
 SESSION_TTL = 30 * 24 * 60 * 60
 MAX_BODY = 8192
-RATE_LIMITS = {'create': (3, 3600), 'join': (10, 3600), 'comment': (10, 3600), 'report': (5, 3600), 'invite_redeem': (5, 3600)}
+MAX_IMAGE_BYTES = 4 * 1024 * 1024
+MAX_IMAGE_PIXELS = 12_000_000
+MAX_IMAGE_SIDE = 4000
+MAX_IMAGES_PER_DARE = 3
+MAX_IMAGE_REQUEST = ((MAX_IMAGE_BYTES + 2) // 3) * 4 + 4096
+RATE_LIMITS = {'create': (3, 3600), 'join': (10, 3600), 'comment': (10, 3600), 'report': (5, 3600), 'invite_redeem': (5, 3600), 'image_upload': (5, 3600)}
+MEDIA_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+if os.name == 'posix':
+    MEDIA_DIR.chmod(0o700)
 os.makedirs(os.path.dirname(os.path.abspath(DB)), exist_ok=True)
 
 
@@ -75,12 +87,23 @@ def init():
           uid TEXT PRIMARY KEY, invite_id INTEGER NOT NULL REFERENCES beta_invites(id),
           created INTEGER NOT NULL, expires INTEGER NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS media(
+          id INTEGER PRIMARY KEY, dare_id INTEGER NOT NULL REFERENCES dares(id),
+          uid TEXT NOT NULL, file_key TEXT NOT NULL UNIQUE, alt_text TEXT NOT NULL,
+          mime TEXT NOT NULL DEFAULT 'image/webp', width INTEGER NOT NULL,
+          height INTEGER NOT NULL, bytes INTEGER NOT NULL, created INTEGER NOT NULL,
+          status TEXT NOT NULL DEFAULT 'pending'
+        );
+        CREATE INDEX IF NOT EXISTS media_dare_status_lookup ON media(dare_id,status);
         ''')
         # Upgrade the earlier prototype without losing its local test data.
         for table in ('dares', 'comments'):
             cols = {row['name'] for row in c.execute(f'PRAGMA table_info({table})')}
             if 'status' not in cols:
                 c.execute(f"ALTER TABLE {table} ADD COLUMN status TEXT NOT NULL DEFAULT 'approved'")
+        dare_cols = {row['name'] for row in c.execute('PRAGMA table_info(dares)')}
+        if 'created_by' not in dare_cols:
+            c.execute("ALTER TABLE dares ADD COLUMN created_by TEXT NOT NULL DEFAULT ''")
 
 
 def parse_text(obj, key, limit):
@@ -88,6 +111,51 @@ def parse_text(obj, key, limit):
     if not isinstance(value, str) or not 1 <= len(value.strip()) <= limit:
         raise ValueError('Invalid field: ' + key)
     return value.strip()
+
+
+def normalize_image(encoded):
+    if not isinstance(encoded, str) or len(encoded) > MAX_IMAGE_REQUEST:
+        raise ValueError('Image exceeds the 4 MB upload limit')
+    try:
+        raw = base64.b64decode(encoded, validate=True)
+    except (ValueError, base64.binascii.Error):
+        raise ValueError('Invalid image data') from None
+    if not raw or len(raw) > MAX_IMAGE_BYTES:
+        raise ValueError('Image exceeds the 4 MB upload limit')
+    try:
+        with Image.open(io.BytesIO(raw)) as source:
+            if source.format not in ('JPEG', 'PNG', 'WEBP'):
+                raise ValueError('Only JPEG, PNG, or WebP images are supported')
+            if source.width * source.height > MAX_IMAGE_PIXELS or max(source.size) > MAX_IMAGE_SIDE:
+                raise ValueError('Image dimensions are too large')
+            source.load()
+            image = ImageOps.exif_transpose(source).convert('RGB')
+            image.thumbnail((MAX_IMAGE_SIDE, MAX_IMAGE_SIDE), Image.Resampling.LANCZOS)
+            out = io.BytesIO()
+            image.save(out, format='WEBP', quality=82, method=4)
+            sanitized = out.getvalue()
+    except (UnidentifiedImageError, OSError, Image.DecompressionBombError, Image.DecompressionBombWarning):
+        raise ValueError('Invalid or unsafe image') from None
+    if len(sanitized) > MAX_IMAGE_BYTES:
+        raise ValueError('Processed image exceeds the 4 MB limit')
+    return sanitized, image.width, image.height
+
+
+def media_path(file_key):
+    if not re.fullmatch(r'[0-9a-f]{32}\.webp', file_key):
+        raise ValueError('Invalid media key')
+    return MEDIA_DIR / file_key
+
+
+def read_media_file(row):
+    expected = row['bytes']
+    if not 0 < expected <= MAX_IMAGE_BYTES:
+        return None
+    path = media_path(row['file_key'])
+    if path.stat().st_size != expected:
+        return None
+    data = path.read_bytes()
+    return data if len(data) == expected else None
 
 
 def new_session():
@@ -124,11 +192,19 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 if active_conn.in_transaction:
                     active_conn.commit()
+                self._new_media_file = None
             except sqlite3.Error:
                 try:
                     active_conn.rollback()
                 except sqlite3.Error:
                     pass
+                orphan = getattr(self, '_new_media_file', None)
+                if orphan:
+                    try:
+                        Path(orphan).unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                self._new_media_file = None
                 status, data = 500, {'error': 'Database error'}
             finally:
                 self._active_conn = None
@@ -196,7 +272,48 @@ class Handler(BaseHTTPRequestHandler):
                   (SELECT count(*) FROM participants p WHERE p.dare_id=d.id) AS joined,
                   EXISTS(SELECT 1 FROM participants p WHERE p.dare_id=d.id AND p.uid=?) AS mine
                   FROM dares d WHERE d.status='approved' ORDER BY d.id DESC LIMIT 200''', (uid,)).fetchall()
-            return self.send(200, [dict(r) for r in rows], cookie=cookie)
+            result = []
+            with connect() as c:
+                for row in rows:
+                    item = dict(row)
+                    item['images'] = [dict(img) for img in c.execute(
+                        "SELECT id,alt_text,width,height FROM media WHERE dare_id=? AND status='approved' ORDER BY id",
+                        (item['id'],)).fetchall()]
+                    item['can_upload'] = c.execute('SELECT created_by FROM dares WHERE id=?', (item['id'],)).fetchone()['created_by'] == uid
+                    result.append(item)
+            return self.send(200, result, cookie=cookie)
+        public_media = re.fullmatch(r'/media/(\d+)', path)
+        if public_media:
+            with connect() as c:
+                image = c.execute('''SELECT m.file_key,m.bytes FROM media m
+                  JOIN dares d ON d.id=m.dare_id
+                  WHERE m.id=? AND m.status='approved' AND d.status='approved' ''',
+                                  (int(public_media[1]),)).fetchone()
+            if not image:
+                return self.send(404, {'error': 'Not found'})
+            try:
+                data = read_media_file(image)
+            except (OSError, ValueError):
+                return self.send(404, {'error': 'Not found'})
+            if data is None:
+                return self.send(404, {'error': 'Not found'})
+            return self.send(200, data, 'image/webp')
+        admin_media = re.fullmatch(r'/api/admin/media/(\d+)', path)
+        if admin_media:
+            ok, result = self.admin_ok()
+            if not ok:
+                return result
+            with connect() as c:
+                image = c.execute('SELECT file_key,bytes FROM media WHERE id=?', (int(admin_media[1]),)).fetchone()
+            if not image:
+                return self.send(404, {'error': 'Not found'})
+            try:
+                data = read_media_file(image)
+            except (OSError, ValueError):
+                return self.send(404, {'error': 'Not found'})
+            if data is None:
+                return self.send(404, {'error': 'Not found'})
+            return self.send(200, data, 'image/webp')
         match = re.fullmatch(r'/api/dares/(\d+)/comments', path)
         if match:
             uid, cookie = self.visitor()
@@ -220,7 +337,8 @@ class Handler(BaseHTTPRequestHandler):
                 dares = c.execute("SELECT id,title,description,location,latitude,longitude,capacity,created FROM dares WHERE status='pending' ORDER BY id LIMIT 100").fetchall()
                 comments = c.execute("SELECT id,dare_id,text,created FROM comments WHERE status='pending' ORDER BY id LIMIT 100").fetchall()
                 reports = c.execute("SELECT id,dare_id,reason,created FROM reports WHERE status='open' ORDER BY id LIMIT 100").fetchall()
-            return self.send(200, {'dares': [dict(x) for x in dares], 'comments': [dict(x) for x in comments], 'reports': [dict(x) for x in reports]})
+                images = c.execute("SELECT id,dare_id,alt_text,width,height,bytes,created FROM media WHERE status='pending' ORDER BY id LIMIT 100").fetchall()
+            return self.send(200, {'dares': [dict(x) for x in dares], 'comments': [dict(x) for x in comments], 'reports': [dict(x) for x in reports], 'images': [dict(x) for x in images]})
         return self.send(404, {'error': 'Not found'})
 
     def origin_allowed(self):
@@ -247,9 +365,11 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(403, {'error': 'Same-origin request required'})
         if self.headers.get_content_type() != 'application/json':
             return self.send(415, {'error': 'JSON required'})
+        path = urlsplit(self.path).path
+        body_limit = MAX_IMAGE_REQUEST if re.fullmatch(r'/api/dares/\d+/media', path) else MAX_BODY
         try:
             length = int(self.headers.get('Content-Length', '0'))
-            if length < 1 or length > MAX_BODY:
+            if length < 1 or length > body_limit:
                 raise ValueError('Invalid body size')
             payload = json.loads(self.rfile.read(length))
             if not isinstance(payload, dict):
@@ -257,8 +377,7 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, json.JSONDecodeError):
             return self.send(400, {'error': 'Invalid JSON request'})
 
-        path = urlsplit(self.path).path
-        admin_match = re.fullmatch(r'/api/admin/(dare|comment|report)/(\d+)/(approve|reject|hide|resolve)', path)
+        admin_match = re.fullmatch(r'/api/admin/(dare|comment|report|media)/(\d+)/(approve|reject|hide|resolve)', path)
         invite_revoke = re.fullmatch(r'/api/admin/invites/(\d+)/revoke', path)
         if path in ('/api/admin/queue', '/api/admin/audit'):
             ok, result = self.admin_ok()
@@ -301,11 +420,13 @@ class Handler(BaseHTTPRequestHandler):
                 'dare': {'approve': ('pending', 'approved'), 'reject': ('pending', 'rejected'), 'hide': ('approved', 'hidden')},
                 'comment': {'approve': ('pending', 'approved'), 'reject': ('pending', 'rejected')},
                 'report': {'resolve': ('open', 'resolved')},
+                'media': {'approve': ('pending', 'approved'), 'reject': ('pending', 'rejected'), 'hide': ('approved', 'hidden')},
             }
             if action not in transitions[kind]:
                 return self.send(404, {'error': 'Not found'})
-            table = {'dare': 'dares', 'comment': 'comments', 'report': 'reports'}[kind]
+            table = {'dare': 'dares', 'comment': 'comments', 'report': 'reports', 'media': 'media'}[kind]
             old_status, new_status = transitions[kind][action]
+            remove_file = None
             with connect() as c:
                 c.execute('BEGIN IMMEDIATE')
                 current = c.execute(f'SELECT status FROM {table} WHERE id=?', (object_id,)).fetchone()
@@ -316,6 +437,14 @@ class Handler(BaseHTTPRequestHandler):
                 c.execute(f'UPDATE {table} SET status=? WHERE id=?', (new_status, object_id))
                 c.execute('''INSERT INTO moderation_audit(object_type,object_id,action,from_status,to_status,actor,created)
                   VALUES(?,?,?,?,?,'admin',?)''', (kind, object_id, action, old_status, new_status, int(time.time())))
+                if kind == 'media' and action in ('reject', 'hide'):
+                    file_row = c.execute('SELECT file_key FROM media WHERE id=?', (object_id,)).fetchone()
+                    remove_file = file_row['file_key'] if file_row else None
+            if remove_file:
+                try:
+                    media_path(remove_file).unlink(missing_ok=True)
+                except OSError:
+                    pass
             return self.send(200, {'ok': True, 'status': new_status})
 
         uid, cookie = self.visitor()
@@ -349,6 +478,41 @@ class Handler(BaseHTTPRequestHandler):
                 if not self.has_beta_access(c, uid):
                     return self.send(403, {'error': 'Invite required'}, cookie=cookie)
 
+                media_match = re.fullmatch(r'/api/dares/(\d+)/media', path)
+                if media_match:
+                    if not self.allowed_rate(c, uid, 'image_upload', now):
+                        return self.send(429, {'error': 'Image upload rate limit reached'}, cookie=cookie)
+                    dare_id = int(media_match[1])
+                    dare = c.execute("SELECT status,created_by FROM dares WHERE id=?", (dare_id,)).fetchone()
+                    if not dare or dare['created_by'] != uid or dare['status'] not in ('pending', 'approved'):
+                        return self.send(404, {'error': 'Challenge not found or unavailable'}, cookie=cookie)
+                    current_count = c.execute("SELECT count(*) FROM media WHERE dare_id=? AND status IN ('pending','approved')", (dare_id,)).fetchone()[0]
+                    if current_count >= MAX_IMAGES_PER_DARE:
+                        return self.send(409, {'error': 'A challenge can have at most 3 pending or approved images'}, cookie=cookie)
+                    if payload.get('photo_rules_accepted') is not True:
+                        return self.send(400, {'error': 'Confirm that the image is non-explicit and contains no private information'}, cookie=cookie)
+                    try:
+                        alt_text = parse_text(payload, 'alt_text', 160)
+                        normalized, width, height = normalize_image(payload.get('image'))
+                    except ValueError as error:
+                        return self.send(400, {'error': str(error)}, cookie=cookie)
+                    file_key = secrets.token_hex(16) + '.webp'
+                    target = media_path(file_key)
+                    with target.open('xb') as stream:
+                        self._new_media_file = str(target)
+                        stream.write(normalized)
+                    if os.name == 'posix':
+                        target.chmod(0o600)
+                    try:
+                        cur = c.execute('''INSERT INTO media(dare_id,uid,file_key,alt_text,mime,width,height,bytes,created,status)
+                          VALUES(?,?,?,?,?,?,?,?,?,'pending')''',
+                                        (dare_id, uid, file_key, alt_text, 'image/webp', width, height, len(normalized), now))
+                    except Exception:
+                        target.unlink(missing_ok=True)
+                        self._new_media_file = None
+                        raise
+                    return self.send(201, {'id': cur.lastrowid, 'status': 'pending_review', 'width': width, 'height': height}, cookie=cookie)
+
                 if path == '/api/dares':
                     if not self.allowed_rate(c, uid, 'create', now):
                         return self.send(429, {'error': 'Rate limit reached'}, cookie=cookie)
@@ -363,8 +527,8 @@ class Handler(BaseHTTPRequestHandler):
                             or not -180 <= lon <= 180 or cap != float(cap_value) or not 2 <= cap <= 100
                             or payload.get('rules_accepted') is not True):
                         raise ValueError('Invalid location, capacity, or missing safety attestation')
-                    cur = c.execute('''INSERT INTO dares(title,description,location,latitude,longitude,capacity,created,status)
-                      VALUES(?,?,?,?,?,?,?,'pending')''', (title, desc, loc, lat, lon, cap, now))
+                    cur = c.execute('''INSERT INTO dares(title,description,location,latitude,longitude,capacity,created,status,created_by)
+                      VALUES(?,?,?,?,?,?,?,'pending',?)''', (title, desc, loc, lat, lon, cap, now, uid))
                     return self.send(201, {'id': cur.lastrowid, 'status': 'pending_review'}, cookie=cookie)
 
                 match = re.fullmatch(r'/api/dares/(\d+)/(join|comment|report)', path)
@@ -408,7 +572,24 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(400, {'error': 'Invalid data'}, cookie=cookie)
         except sqlite3.Error:
             self._active_conn = None
+            orphan = getattr(self, '_new_media_file', None)
+            if orphan:
+                try:
+                    Path(orphan).unlink(missing_ok=True)
+                except OSError:
+                    pass
+            self._new_media_file = None
             return self.send(500, {'error': 'Database error'}, cookie=cookie)
+        except OSError:
+            self._active_conn = None
+            orphan = getattr(self, '_new_media_file', None)
+            if orphan:
+                try:
+                    Path(orphan).unlink(missing_ok=True)
+                except OSError:
+                    pass
+            self._new_media_file = None
+            return self.send(500, {'error': 'Media storage error'}, cookie=cookie)
 
 def validate_config():
     if PRODUCTION:
@@ -418,6 +599,11 @@ def validate_config():
             raise SystemExit('Production requires an ADMIN_TOKEN of at least 32 characters')
         if os.getenv('COOKIE_SECURE') != '1':
             raise SystemExit('Production requires COOKIE_SECURE=1')
+        if not os.getenv('MEDIA_DIR'):
+            raise SystemExit('Production requires MEDIA_DIR on persistent storage')
+        static_root = (ROOT / 'static').resolve()
+        if MEDIA_DIR == static_root or static_root in MEDIA_DIR.parents:
+            raise SystemExit('MEDIA_DIR must be outside the static web root')
 
 
 if __name__ == '__main__':

@@ -1,11 +1,14 @@
 """End-to-end HTTP integration checks using only the Python standard library."""
+import base64
 import importlib.util
+import io
 import json
 import os
 import socket
 import tempfile
 import threading
 import unittest
+from PIL import Image
 from http.cookiejar import CookieJar
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -15,6 +18,7 @@ from urllib.request import HTTPCookieProcessor, Request, build_opener
 TEMP = tempfile.TemporaryDirectory()
 SERVER_PATH = Path(__file__).resolve().parents[1] / 'server.py'
 os.environ['DATABASE_PATH'] = str(Path(TEMP.name) / 'http-test.db')
+os.environ['MEDIA_DIR'] = str(Path(TEMP.name) / 'http-media')
 os.environ['SESSION_SECRET'] = 'integration-test-secret-not-for-production'
 SPEC = importlib.util.spec_from_file_location('city_server_http_integration', SERVER_PATH)
 server_module = importlib.util.module_from_spec(SPEC)
@@ -128,6 +132,25 @@ class HttpIntegrationTest(unittest.TestCase):
             other_browser, 'POST', '/api/invite/redeem', {'code': invite['code']}, origin=True)
         self.assertEqual(status, 403)
         self.assertEqual(self.call(other_browser, 'GET', '/api/dares')[0], 401)
+
+    def test_image_upload_review_and_publication_over_http(self):
+        status, invite, _ = self.call(self.client, 'POST', '/api/admin/invites', {}, origin=True, token=server_module.ADMIN_TOKEN)
+        self.assertEqual(status, 201)
+        self.assertEqual(self.call(self.client, 'POST', '/api/invite/redeem', {'code':invite['code']}, origin=True)[0], 200)
+        challenge = {'title':'Reto con foto','description':'Prueba','location':'Parque','latitude':31.6,'longitude':-106.4,'capacity':3,'rules_accepted':True}
+        status, created, _ = self.call(self.client, 'POST', '/api/dares', challenge, origin=True)
+        self.assertEqual(status, 201)
+        image = Image.new('RGB', (40, 24), (20, 140, 90)); output=io.BytesIO(); image.save(output, format='PNG')
+        payload = {'image':base64.b64encode(output.getvalue()).decode(),'alt_text':'Vista del parque','photo_rules_accepted':True}
+        status, media, _ = self.call(self.client, 'POST', f"/api/dares/{created['id']}/media", payload, origin=True)
+        self.assertEqual(status, 201, media)
+        self.assertEqual(self.call(self.client, 'GET', f"/media/{media['id']}")[0], 404)
+        status, private_image, headers = self.call(self.client, 'GET', f"/api/admin/media/{media['id']}", token=server_module.ADMIN_TOKEN)
+        self.assertEqual(status, 200); self.assertEqual(headers['Content-Type'], 'image/webp')
+        self.assertEqual(self.call(self.client, 'POST', f"/api/admin/dare/{created['id']}/approve", {}, origin=True, token=server_module.ADMIN_TOKEN)[0], 200)
+        self.assertEqual(self.call(self.client, 'POST', f"/api/admin/media/{media['id']}/approve", {}, origin=True, token=server_module.ADMIN_TOKEN)[0], 200)
+        status, public_image, _ = self.call(self.client, 'GET', f"/media/{media['id']}")
+        self.assertEqual(status, 200); self.assertEqual(public_image, private_image)
 
     def test_real_http_rejects_cross_origin_posts(self):
         status, payload, _ = self.call(
