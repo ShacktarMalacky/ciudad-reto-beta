@@ -11,7 +11,7 @@ Aplicación propia inspirada en el patrón de retos sobre un mapa. No usa Dareci
 - La ubicación del marcador se redondea en la respuesta pública a tres decimales (aprox. cuadricula de 110 m); el texto del lugar que se aprueba sí será público. No publiques domicilios ni lugares sensibles.
 - Cookies de visitante firmadas, `HttpOnly`, `SameSite=Strict`, caducidad de 30 días, `Secure` configurable bajo HTTPS; límites básicos por cookie; validación de JSON y origen; cabeceras defensivas y límites de tamaño.
 - Revisión manual autenticada mediante `ADMIN_TOKEN`; no se devuelve el secreto a la app pública.
-- **Trece pruebas** de manejadores HTTP simulados: acceso sin invitación, emisión/revocación/caducidad y uso concurrente único de códigos, moderación, límites de cupo, persistencia, validación y orígenes cruzados. No equivalen a una prueba completa de navegador ni a una auditoría de seguridad.
+- **Quince pruebas automatizadas:** trece de manejadores simulados y dos de integración HTTP real (canje, cookie, creación pendiente, bloqueo entre navegadores y rechazo de otro origen). No equivalen a una prueba visual completa de navegador/móvil ni a una auditoría de seguridad.
 
 ## Límite importante
 Esto **todavía no es una beta pública segura**. El acceso de invitación limita un piloto pequeño, pero no verifica identidad: no hay cuentas, correo verificado, recuperación ni revocación individual de una sesión ya canjeada. Los límites por navegador se pueden evadir creando otra sesión. No hay panel web de moderación, herramienta de apelaciones, cobertura de pruebas en navegador, políticas legales revisadas, alertas operativas ni restauración de respaldo ensayada. No se admiten pagos ni recompensas. Úsalo solo como piloto pequeño con supervisión manual; no lo anuncies al público.
@@ -26,7 +26,7 @@ Requiere Python 3.10+; no hay dependencias externas para el servidor.
     python3 server.py
 
 El servidor queda cerrado al tráfico de la app hasta canjear un código. Para emitirlo, manda `POST /api/admin/invites` con encabezados `Origin: http://localhost:8000`, `Content-Type: application/json` y `Authorization: Bearer $ADMIN_TOKEN`; copia el código de la respuesta una sola vez y envíalo por un canal privado.
-Abrir `http://localhost:8000`. El mapa carga Leaflet y teselas en línea desde sus proveedores, no es modo sin conexión. Las peticiones POST requieren origen del mismo sitio y JSON.
+Abrir `http://localhost:8000`. El mapa carga Leaflet y teselas en línea desde sus proveedores, no es modo sin conexión. Las peticiones POST requieren origen del mismo sitio y JSON. El conjunto automatizado prueba la app por manejadores y por HTTP real, pero no prueba renderizado visual ni comportamiento en navegadores móviles.
 
 ## Preparar un despliegue de beta
 1. No uses el filesystem efímero ni la instancia Free para guardar datos de usuarios. Render documenta que Free pierde archivos locales al reiniciar o dormir; su Postgres Free vence a los 30 días y no incluye backups. Revisa planes/costos actuales antes de crear el servicio.

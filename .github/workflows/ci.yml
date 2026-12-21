@@ -20,7 +20,7 @@ jobs:
         with:
           node-version: '22'
       - name: Check Python syntax
-        run: python -m py_compile server.py tests/test_server.py
+        run: python -m py_compile server.py tests/test_server.py tests/test_http_integration.py
       - name: Check browser JavaScript syntax
         run: node --check static/app.js
       - name: Run server tests
