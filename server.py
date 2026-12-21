@@ -21,7 +21,7 @@ ADMIN_TOKEN = os.getenv('ADMIN_TOKEN', '')
 PRODUCTION = os.getenv('APP_ENV', '').lower() == 'production'
 SESSION_TTL = 30 * 24 * 60 * 60
 MAX_BODY = 8192
-RATE_LIMITS = {'create': (3, 3600), 'join': (10, 3600), 'comment': (10, 3600), 'report': (5, 3600)}
+RATE_LIMITS = {'create': (3, 3600), 'join': (10, 3600), 'comment': (10, 3600), 'report': (5, 3600), 'invite_redeem': (5, 3600)}
 os.makedirs(os.path.dirname(os.path.abspath(DB)), exist_ok=True)
 
 
@@ -67,6 +67,14 @@ def init():
           action TEXT NOT NULL, from_status TEXT NOT NULL, to_status TEXT NOT NULL,
           actor TEXT NOT NULL DEFAULT 'admin', created INTEGER NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS beta_invites(
+          id INTEGER PRIMARY KEY, code_hash TEXT NOT NULL UNIQUE, created INTEGER NOT NULL,
+          expires INTEGER NOT NULL, redeemed_uid TEXT, redeemed_at INTEGER, revoked INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS beta_grants(
+          uid TEXT PRIMARY KEY, invite_id INTEGER NOT NULL REFERENCES beta_invites(id),
+          created INTEGER NOT NULL, expires INTEGER NOT NULL
+        );
         ''')
         # Upgrade the earlier prototype without losing its local test data.
         for table in ('dares', 'comments'):
@@ -111,6 +119,19 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def send(self, status, data, ctype='application/json; charset=utf-8', cookie=None):
+        active_conn = getattr(self, '_active_conn', None)
+        if active_conn is not None:
+            try:
+                if active_conn.in_transaction:
+                    active_conn.commit()
+            except sqlite3.Error:
+                try:
+                    active_conn.rollback()
+                except sqlite3.Error:
+                    pass
+                status, data = 500, {'error': 'Database error'}
+            finally:
+                self._active_conn = None
         if isinstance(data, (dict, list)):
             data = json.dumps(data, ensure_ascii=False).encode()
         elif isinstance(data, str):
@@ -155,6 +176,10 @@ class Handler(BaseHTTPRequestHandler):
             return False, self.send(401, {'error': 'Unauthorized'})
         return True, None
 
+    def has_beta_access(self, conn, uid):
+        row = conn.execute('SELECT expires FROM beta_grants WHERE uid=?', (uid,)).fetchone()
+        return bool(row and row['expires'] > int(time.time()))
+
     def do_GET(self):
         path = urlsplit(self.path).path
         if path == '/':
@@ -165,6 +190,8 @@ class Handler(BaseHTTPRequestHandler):
         if path == '/api/dares':
             uid, cookie = self.visitor()
             with connect() as c:
+                if not self.has_beta_access(c, uid):
+                    return self.send(401, {'error': 'Invite required'}, cookie=cookie)
                 rows = c.execute('''SELECT d.id,d.title,d.description,d.location,ROUND(d.latitude,3) AS latitude,ROUND(d.longitude,3) AS longitude,d.capacity,d.created,d.status,
                   (SELECT count(*) FROM participants p WHERE p.dare_id=d.id) AS joined,
                   EXISTS(SELECT 1 FROM participants p WHERE p.dare_id=d.id AND p.uid=?) AS mine
@@ -172,10 +199,15 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(200, [dict(r) for r in rows], cookie=cookie)
         match = re.fullmatch(r'/api/dares/(\d+)/comments', path)
         if match:
+            uid, cookie = self.visitor()
             with connect() as c:
-                rows = c.execute('''SELECT text,created FROM comments
-                  WHERE dare_id=? AND status='approved' ORDER BY id DESC LIMIT 50''', (int(match[1]),)).fetchall()
-            return self.send(200, [dict(r) for r in rows])
+                if not self.has_beta_access(c, uid):
+                    return self.send(401, {'error': 'Invite required'}, cookie=cookie)
+                rows = c.execute('''SELECT c.text,c.created FROM comments c
+                  WHERE c.dare_id=? AND c.status='approved'
+                    AND EXISTS(SELECT 1 FROM dares d WHERE d.id=c.dare_id AND d.status='approved')
+                  ORDER BY c.id DESC LIMIT 50''', (int(match[1]),)).fetchall()
+            return self.send(200, [dict(r) for r in rows], cookie=cookie)
         if path in ('/api/admin/queue', '/api/admin/audit'):
             ok, result = self.admin_ok()
             if not ok:
@@ -227,12 +259,43 @@ class Handler(BaseHTTPRequestHandler):
 
         path = urlsplit(self.path).path
         admin_match = re.fullmatch(r'/api/admin/(dare|comment|report)/(\d+)/(approve|reject|hide|resolve)', path)
-        if path in ('/api/admin/queue', '/api/admin/audit') or admin_match:
+        invite_revoke = re.fullmatch(r'/api/admin/invites/(\d+)/revoke', path)
+        if path in ('/api/admin/queue', '/api/admin/audit'):
             ok, result = self.admin_ok()
             if not ok:
                 return result
-            if path in ('/api/admin/queue', '/api/admin/audit'):
-                return self.send(405, {'error': 'Use GET for this moderation endpoint'})
+            return self.send(405, {'error': 'Use GET for this moderation endpoint'})
+        if path == '/api/admin/invites':
+            ok, result = self.admin_ok()
+            if not ok:
+                return result
+            try:
+                expires_in = int(payload.get('expires_in_seconds', 7 * 86400))
+            except (ValueError, TypeError):
+                return self.send(400, {'error': 'Invalid expiry'})
+            if not 3600 <= expires_in <= 30 * 86400:
+                return self.send(400, {'error': 'Invite expiry must be 1 to 30 days'})
+            code = secrets.token_urlsafe(32)
+            now = int(time.time())
+            with connect() as c:
+                cur = c.execute('INSERT INTO beta_invites(code_hash,created,expires) VALUES(?,?,?)',
+                                (hashlib.sha256(code.encode()).hexdigest(), now, now + expires_in))
+            # Raw token is returned once, only after authenticating the administrator.
+            return self.send(201, {'id': cur.lastrowid, 'code': code, 'expires': now + expires_in, 'uses': 1})
+        if invite_revoke:
+            ok, result = self.admin_ok()
+            if not ok:
+                return result
+            with connect() as c:
+                cur = c.execute('UPDATE beta_invites SET revoked=1 WHERE id=? AND redeemed_uid IS NULL AND revoked=0',
+                                (int(invite_revoke.group(1)),))
+            if not cur.rowcount:
+                return self.send(404, {'error': 'Active unused invite not found'})
+            return self.send(200, {'ok': True})
+        if admin_match:
+            ok, result = self.admin_ok()
+            if not ok:
+                return result
             kind, object_id, action = admin_match.group(1), int(admin_match.group(2)), admin_match.group(3)
             transitions = {
                 'dare': {'approve': ('pending', 'approved'), 'reject': ('pending', 'rejected'), 'hide': ('approved', 'hidden')},
@@ -257,75 +320,97 @@ class Handler(BaseHTTPRequestHandler):
 
         uid, cookie = self.visitor()
         now = int(time.time())
-        status, response = 200, {'ok': True}
         try:
             with connect() as c:
+                self._active_conn = c
                 c.execute('BEGIN IMMEDIATE')
+                if path == '/api/invite/redeem':
+                    if not self.allowed_rate(c, uid, 'invite_redeem', now):
+                        return self.send(429, {'error': 'Too many attempts; try later'}, cookie=cookie)
+                    raw_code = payload.get('code')
+                    if not isinstance(raw_code, str) or not 20 <= len(raw_code.strip()) <= 128:
+                        return self.send(400, {'error': 'Invalid invite'}, cookie=cookie)
+                    code_hash = hashlib.sha256(raw_code.strip().encode()).hexdigest()
+                    invite = c.execute('SELECT id,expires,revoked,redeemed_uid FROM beta_invites WHERE code_hash=?',
+                                       (code_hash,)).fetchone()
+                    if not invite or invite['revoked'] or invite['redeemed_uid'] or invite['expires'] <= now:
+                        return self.send(403, {'error': 'Invalid, expired, or already used invite'}, cookie=cookie)
+                    cur = c.execute('''UPDATE beta_invites SET redeemed_uid=?,redeemed_at=?
+                      WHERE id=? AND redeemed_uid IS NULL AND revoked=0 AND expires>?''',
+                                    (uid, now, invite['id'], now))
+                    if cur.rowcount != 1:
+                        return self.send(403, {'error': 'Invalid, expired, or already used invite'}, cookie=cookie)
+                    c.execute('''INSERT INTO beta_grants(uid,invite_id,created,expires) VALUES(?,?,?,?)
+                      ON CONFLICT(uid) DO UPDATE SET invite_id=excluded.invite_id,
+                      created=excluded.created,expires=excluded.expires''',
+                              (uid, invite['id'], now, invite['expires']))
+                    return self.send(200, {'ok': True, 'expires': invite['expires']}, cookie=cookie)
+
+                if not self.has_beta_access(c, uid):
+                    return self.send(403, {'error': 'Invite required'}, cookie=cookie)
+
                 if path == '/api/dares':
                     if not self.allowed_rate(c, uid, 'create', now):
-                        status, response = 429, {'error': 'Rate limit reached'}
-                    else:
-                        title = parse_text(payload, 'title', 100)
-                        desc = parse_text(payload, 'description', 500)
-                        loc = parse_text(payload, 'location', 150)
-                        lat_value, lon_value, cap_value = payload.get('latitude'), payload.get('longitude'), payload.get('capacity')
-                        if isinstance(lat_value, bool) or isinstance(lon_value, bool) or isinstance(cap_value, bool):
-                            raise ValueError('Invalid numbers')
-                        lat, lon, cap = float(lat_value), float(lon_value), int(cap_value)
-                        if (not math.isfinite(lat) or not math.isfinite(lon) or not -90 <= lat <= 90
-                                or not -180 <= lon <= 180 or cap != float(cap_value) or not 2 <= cap <= 100
-                                or payload.get('rules_accepted') is not True):
-                            raise ValueError('Invalid location, capacity, or missing safety attestation')
-                        cur = c.execute('''INSERT INTO dares(title,description,location,latitude,longitude,capacity,created,status)
-                          VALUES(?,?,?,?,?,?,?,'pending')''', (title, desc, loc, lat, lon, cap, now))
-                        status, response = 201, {'id': cur.lastrowid, 'status': 'pending_review'}
+                        return self.send(429, {'error': 'Rate limit reached'}, cookie=cookie)
+                    title = parse_text(payload, 'title', 100)
+                    desc = parse_text(payload, 'description', 500)
+                    loc = parse_text(payload, 'location', 150)
+                    lat_value, lon_value, cap_value = payload.get('latitude'), payload.get('longitude'), payload.get('capacity')
+                    if isinstance(lat_value, bool) or isinstance(lon_value, bool) or isinstance(cap_value, bool):
+                        raise ValueError('Invalid numbers')
+                    lat, lon, cap = float(lat_value), float(lon_value), int(cap_value)
+                    if (not math.isfinite(lat) or not math.isfinite(lon) or not -90 <= lat <= 90
+                            or not -180 <= lon <= 180 or cap != float(cap_value) or not 2 <= cap <= 100
+                            or payload.get('rules_accepted') is not True):
+                        raise ValueError('Invalid location, capacity, or missing safety attestation')
+                    cur = c.execute('''INSERT INTO dares(title,description,location,latitude,longitude,capacity,created,status)
+                      VALUES(?,?,?,?,?,?,?,'pending')''', (title, desc, loc, lat, lon, cap, now))
+                    return self.send(201, {'id': cur.lastrowid, 'status': 'pending_review'}, cookie=cookie)
+
+                match = re.fullmatch(r'/api/dares/(\d+)/(join|comment|report)', path)
+                if not match:
+                    return self.send(404, {'error': 'Not found'}, cookie=cookie)
+                dare_id, action = int(match[1]), match[2]
+                if not self.allowed_rate(c, uid, action, now):
+                    return self.send(429, {'error': 'Rate limit reached'}, cookie=cookie)
+                if action == 'report':
+                    reason = payload.get('reason')
+                    if reason not in ('unsafe', 'harassment', 'illegal', 'spam', 'other'):
+                        raise ValueError('Invalid report reason')
+                    dare = c.execute("SELECT id FROM dares WHERE id=? AND status='approved'", (dare_id,)).fetchone()
+                    if not dare:
+                        return self.send(404, {'error': 'Dare not found'}, cookie=cookie)
+                    c.execute("INSERT OR IGNORE INTO reports(dare_id,uid,reason,created,status) VALUES(?,?,?,?,'open')",
+                              (dare_id, uid, reason, now))
+                    return self.send(200, {'ok': True}, cookie=cookie)
+                if action == 'comment':
+                    text = parse_text(payload, 'text', 300)
+                    dare = c.execute("SELECT id FROM dares WHERE id=? AND status='approved'", (dare_id,)).fetchone()
+                    if not dare:
+                        return self.send(404, {'error': 'Dare not found'}, cookie=cookie)
+                    cur = c.execute("INSERT INTO comments(dare_id,text,created,status) VALUES(?,?,?,'pending')",
+                                    (dare_id, text, now))
+                    return self.send(200, {'ok': True, 'id': cur.lastrowid, 'status': 'pending_review'}, cookie=cookie)
+                dare = c.execute("SELECT capacity FROM dares WHERE id=? AND status='approved'", (dare_id,)).fetchone()
+                if not dare:
+                    return self.send(404, {'error': 'Dare not found'}, cookie=cookie)
+                exists = c.execute('SELECT 1 FROM participants WHERE dare_id=? AND uid=?', (dare_id, uid)).fetchone()
+                if exists:
+                    c.execute('DELETE FROM participants WHERE dare_id=? AND uid=?', (dare_id, uid))
                 else:
-                    match = re.fullmatch(r'/api/dares/(\d+)/(join|comment|report)', path)
-                    if not match:
-                        status, response = 404, {'error': 'Not found'}
-                    else:
-                        dare_id, action = int(match[1]), match[2]
-                        if not self.allowed_rate(c, uid, action, now):
-                            status, response = 429, {'error': 'Rate limit reached'}
-                        elif action == 'report':
-                            reason = payload.get('reason')
-                            if reason not in ('unsafe', 'harassment', 'illegal', 'spam', 'other'):
-                                raise ValueError('Invalid report reason')
-                            dare = c.execute("SELECT id FROM dares WHERE id=? AND status='approved'", (dare_id,)).fetchone()
-                            if not dare:
-                                status, response = 404, {'error': 'Dare not found'}
-                            else:
-                                c.execute("INSERT OR IGNORE INTO reports(dare_id,uid,reason,created,status) VALUES(?,?,?,?,'open')", (dare_id, uid, reason, now))
-                        elif action == 'comment':
-                            text = parse_text(payload, 'text', 300)
-                            dare = c.execute("SELECT id FROM dares WHERE id=? AND status='approved'", (dare_id,)).fetchone()
-                            if not dare:
-                                status, response = 404, {'error': 'Dare not found'}
-                            else:
-                                cur = c.execute("INSERT INTO comments(dare_id,text,created,status) VALUES(?,?,?,'pending')", (dare_id, text, now))
-                                response = {'ok': True, 'id': cur.lastrowid, 'status': 'pending_review'}
-                        else:
-                            dare = c.execute("SELECT capacity FROM dares WHERE id=? AND status='approved'", (dare_id,)).fetchone()
-                            if not dare:
-                                status, response = 404, {'error': 'Dare not found'}
-                            else:
-                                exists = c.execute('SELECT 1 FROM participants WHERE dare_id=? AND uid=?', (dare_id, uid)).fetchone()
-                                if exists:
-                                    c.execute('DELETE FROM participants WHERE dare_id=? AND uid=?', (dare_id, uid))
-                                else:
-                                    count = c.execute('SELECT count(*) FROM participants WHERE dare_id=?', (dare_id,)).fetchone()[0]
-                                    if count >= dare['capacity']:
-                                        status, response = 409, {'error': 'Dare is full'}
-                                    else:
-                                        c.execute('INSERT INTO participants(dare_id,uid) VALUES(?,?)', (dare_id, uid))
+                    count = c.execute('SELECT count(*) FROM participants WHERE dare_id=?', (dare_id,)).fetchone()[0]
+                    if count >= dare['capacity']:
+                        return self.send(409, {'error': 'Dare is full'}, cookie=cookie)
+                    c.execute('INSERT INTO participants(dare_id,uid) VALUES(?,?)', (dare_id, uid))
+                return self.send(200, {'ok': True}, cookie=cookie)
         except (ValueError, TypeError, OverflowError, sqlite3.IntegrityError):
-            return self.send(400, {'error': 'Invalid data'})
+            self._active_conn = None
+            return self.send(400, {'error': 'Invalid data'}, cookie=cookie)
         except sqlite3.Error:
-            return self.send(500, {'error': 'Database error'})
-        return self.send(status, response, cookie=cookie)
+            self._active_conn = None
+            return self.send(500, {'error': 'Database error'}, cookie=cookie)
 
-
-if __name__ == '__main__':
+def validate_config():
     if PRODUCTION:
         if len(SECRET) < 32 or SECRET == 'development-only-do-not-expose':
             raise SystemExit('Production requires a random SESSION_SECRET of at least 32 characters')
@@ -333,6 +418,10 @@ if __name__ == '__main__':
             raise SystemExit('Production requires an ADMIN_TOKEN of at least 32 characters')
         if os.getenv('COOKIE_SECURE') != '1':
             raise SystemExit('Production requires COOKIE_SECURE=1')
+
+
+if __name__ == '__main__':
+    validate_config()
     init()
     port = int(os.getenv('PORT', '8000'))
     print('Ciudad Reto listening on port', port, flush=True)

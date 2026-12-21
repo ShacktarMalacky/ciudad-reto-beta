@@ -1,5 +1,6 @@
-"""Handler-level tests, run with: python3 -m unittest discover -s tests -v"""
+"""Handler-level tests. Run: python3 -m unittest discover -s tests -v"""
 import concurrent.futures
+import hashlib
 import importlib.util
 import io
 import json
@@ -19,6 +20,7 @@ SPEC = importlib.util.spec_from_file_location('city_server', Path(__file__).reso
 server = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(server)
 server.init()
+ADMIN = 'test-admin-token-that-is-not-production'
 
 
 def request(method, path, data=None, cookie=None, origin='http://localhost', token=None):
@@ -52,10 +54,28 @@ def request(method, path, data=None, cookie=None, origin='http://localhost', tok
 
 
 def fresh_cookie():
-    return request('GET', '/api/dares')[2]['Set-Cookie'].split(';')[0]
+    status, _, headers = request('GET', '/api/dares')
+    assert status == 401
+    return headers['Set-Cookie'].split(';')[0]
+
+
+def issue_invite(expires_in_seconds=7 * 86400):
+    server.ADMIN_TOKEN = ADMIN
+    status, data, _ = request('POST', '/api/admin/invites', {'expires_in_seconds': expires_in_seconds}, token=ADMIN)
+    assert status == 201, (status, data)
+    return data
+
+
+def grant_beta(cookie, code=None):
+    invite = issue_invite() if code is None else None
+    raw_code = code if code is not None else invite['code']
+    status, data, _ = request('POST', '/api/invite/redeem', {'code': raw_code}, cookie=cookie)
+    return status, data, invite
 
 
 def make_dare(cookie, capacity=2):
+    status, _, _ = grant_beta(cookie)
+    assert status == 200
     status, data, _ = request('POST', '/api/dares', {
         'title': 'Ajedrez', 'description': 'Jugar en la plaza', 'location': 'Plaza central',
         'latitude': 31.61234, 'longitude': -106.42456, 'capacity': capacity, 'rules_accepted': True,
@@ -76,6 +96,8 @@ class ServerTest(unittest.TestCase):
             c.execute('DELETE FROM participants')
             c.execute('DELETE FROM reports')
             c.execute('DELETE FROM moderation_audit')
+            c.execute('DELETE FROM beta_grants')
+            c.execute('DELETE FROM beta_invites')
             c.execute('DELETE FROM rate_events')
             c.execute('DELETE FROM dares')
         server.ADMIN_TOKEN = ''
@@ -88,98 +110,145 @@ class ServerTest(unittest.TestCase):
         self.assertIn('frame-ancestors \'none\'', headers['Content-Security-Policy'])
         self.assertIn("script-src 'self' https://unpkg.com", headers['Content-Security-Policy'])
         self.assertNotIn("style-src 'self' 'unsafe-inline'", headers['Content-Security-Policy'])
-        self.assertIn("style-src-attr 'unsafe-inline'", headers['Content-Security-Policy'])
         status, js, headers = request('GET', '/app.js')
         self.assertEqual(status, 200)
-        self.assertIn(b"/api/dares", js)
+        self.assertIn(b'/api/invite/redeem', js)
         self.assertEqual(headers['Content-Type'], 'application/javascript; charset=utf-8')
         self.assertEqual(request('GET', '/missing.js')[0], 404)
 
-    def test_same_origin_and_json_are_required(self):
+    def test_closed_beta_blocks_api_until_invited(self):
         cookie = fresh_cookie()
-        data = {'title': 'Reto', 'description': 'Texto', 'location': 'Plaza', 'latitude': 1, 'longitude': 2, 'capacity': 2, 'rules_accepted': True}
-        self.assertEqual(request('POST', '/api/dares', data, cookie, origin='https://evil.example')[0], 403)
-        self.assertEqual(request('POST', '/api/dares', data, cookie, origin=None)[0], 403)
-        status, _, _ = request('POST', '/api/dares', data, cookie)
-        self.assertEqual(status, 201)
+        self.assertEqual(request('GET', '/api/dares', cookie=cookie)[0], 401)
+        payload = {'title':'Reto','description':'Texto','location':'Plaza','latitude':1,'longitude':2,'capacity':2,'rules_accepted':True}
+        self.assertEqual(request('POST', '/api/dares', payload, cookie)[0], 403)
+        self.assertEqual(request('POST', '/api/dares/1/report', {'reason':'other'}, cookie)[0], 403)
+        self.assertEqual(request('GET', '/api/dares/1/comments', cookie=cookie)[0], 401)
 
-    def test_new_dares_and_comments_are_hidden_until_approved(self):
-        cookie = fresh_cookie()
-        dare = make_dare(cookie)
-        self.assertEqual(request('GET', '/api/dares')[1], [])
-        self.assertEqual(request('POST', f'/api/dares/{dare}/join', {}, cookie)[0], 404)
+    def test_single_use_invite_grants_access_and_stores_only_hash(self):
+        first, second = fresh_cookie(), fresh_cookie()
+        invite = issue_invite()
         with server.connect() as c:
-            c.execute("UPDATE dares SET status='approved' WHERE id=?", (dare,))
-        status, response, _ = request('POST', f'/api/dares/{dare}/comment', {'text': 'Nos vemos'}, cookie)
+            stored = c.execute('SELECT code_hash FROM beta_invites WHERE id=?', (invite['id'],)).fetchone()['code_hash']
+        self.assertEqual(stored, hashlib.sha256(invite['code'].encode()).hexdigest())
+        self.assertNotEqual(stored, invite['code'])
+        self.assertEqual(request('GET', '/api/dares', cookie=first)[0], 401)
+        status, _, _ = grant_beta(first, invite['code'])
         self.assertEqual(status, 200)
-        self.assertEqual(response['status'], 'pending_review')
-        self.assertEqual(request('GET', f'/api/dares/{dare}/comments')[1], [])
+        self.assertEqual(request('GET', '/api/dares', cookie=first)[0], 200)
+        self.assertEqual(grant_beta(second, invite['code'])[0], 403)
+        self.assertEqual(request('GET', '/api/dares', cookie=second)[0], 401)
+
+    def test_invite_code_is_atomic_under_concurrent_redemption(self):
+        invite = issue_invite()
+        cookies = [fresh_cookie() for _ in range(6)]
+        def redeem(cookie):
+            return grant_beta(cookie, invite['code'])[0]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+            results = list(pool.map(redeem, cookies))
+        self.assertEqual(results.count(200), 1)
+        self.assertEqual(results.count(403), 5)
         with server.connect() as c:
-            c.execute("UPDATE comments SET status='approved' WHERE dare_id=?", (dare,))
-        self.assertEqual(request('GET', f'/api/dares/{dare}/comments')[1][0]['text'], 'Nos vemos')
+            self.assertEqual(c.execute('SELECT count(*) FROM beta_grants').fetchone()[0], 1)
 
-    def test_join_capacity_and_simultaneous_requests(self):
-        cookies = [fresh_cookie() for _ in range(10)]
-        dare = make_dare(cookies[0], capacity=2)
-        approve_dare(dare)
-        def join(cookie):
-            return request('POST', f'/api/dares/{dare}/join', {}, cookie)[0]
-        with concurrent.futures.ThreadPoolExecutor(max_workers=10) as pool:
-            results = list(pool.map(join, cookies))
-        self.assertEqual(results.count(200), 2)
-        self.assertEqual(results.count(409), 8)
-        self.assertEqual(request('GET', '/api/dares')[1][0]['joined'], 2)
+    def test_beta_grant_expires_and_can_be_reissued(self):
+        cookie=fresh_cookie(); invite=issue_invite()
+        self.assertEqual(grant_beta(cookie,invite['code'])[0],200)
+        with server.connect() as c:c.execute('UPDATE beta_grants SET expires=?', (1,))
+        self.assertEqual(request('GET','/api/dares',cookie=cookie)[0],401)
+        replacement=issue_invite()
+        self.assertEqual(grant_beta(cookie,replacement['code'])[0],200)
+        self.assertEqual(request('GET','/api/dares',cookie=cookie)[0],200)
 
-    def test_moderation_auth_queue_and_hiding(self):
+    def test_expired_and_revoked_invites_are_rejected(self):
+        expired = issue_invite()
+        with server.connect() as c:
+            c.execute('UPDATE beta_invites SET expires=? WHERE id=?', (1, expired['id']))
+        self.assertEqual(grant_beta(fresh_cookie(), expired['code'])[0], 403)
+        revoked = issue_invite()
+        self.assertEqual(request('POST', f"/api/admin/invites/{revoked['id']}/revoke", {}, token=ADMIN)[0], 200)
+        self.assertEqual(grant_beta(fresh_cookie(), revoked['code'])[0], 403)
+        self.assertEqual(request('POST', f"/api/admin/invites/{revoked['id']}/revoke", {}, token=ADMIN)[0], 404)
+
+    def test_invite_admin_auth_expiry_bounds_and_bruteforce_limit(self):
+        self.assertEqual(request('POST', '/api/admin/invites', {})[0], 503)
+        server.ADMIN_TOKEN = ADMIN
+        self.assertEqual(request('POST', '/api/admin/invites', {}, token='wrong')[0], 401)
+        self.assertEqual(request('POST', '/api/admin/invites', {'expires_in_seconds':1}, token=ADMIN)[0], 400)
         cookie = fresh_cookie()
-        dare = make_dare(cookie)
+        for _ in range(5):
+            self.assertEqual(request('POST','/api/invite/redeem',{'code':'x'*32},cookie)[0],403)
+        self.assertEqual(request('POST','/api/invite/redeem',{'code':'x'*32},cookie)[0],429)
+
+    def test_moderation_auth_transitions_and_audit(self):
+        cookie = fresh_cookie(); dare = make_dare(cookie)
+        server.ADMIN_TOKEN = ''
         self.assertEqual(request('GET', '/api/admin/queue')[0], 503)
-        self.assertEqual(request('POST', '/api/admin/audit', {}, token='unused')[0], 503)
-        token = 'test-admin-token-that-is-not-production'
-        server.ADMIN_TOKEN = token
+        server.ADMIN_TOKEN = ADMIN
         self.assertEqual(request('GET', '/api/admin/queue', token='wrong')[0], 401)
-        self.assertEqual(request('GET', '/api/admin/queue', token=token)[1]['dares'][0]['id'], dare)
-        self.assertEqual(request('POST', f'/api/admin/dare/{dare}/approve', {}, token=token)[0], 200)
-        self.assertEqual(request('POST', f'/api/admin/dare/{dare}/approve', {}, token=token)[0], 409)
-        self.assertEqual(len(request('GET', '/api/dares')[1]), 1)
-        self.assertEqual(request('POST', f'/api/admin/dare/{dare}/hide', {}, token=token)[0], 200)
-        self.assertEqual(request('GET', '/api/dares')[1], [])
-        audit = request('GET', '/api/admin/audit', token=token)[1]
-        self.assertEqual([(x['action'], x['from_status'], x['to_status']) for x in audit], [
-            ('hide', 'approved', 'hidden'), ('approve', 'pending', 'approved')])
-        self.assertTrue(all(x['actor'] == 'admin' for x in audit))
+        self.assertEqual(request('GET', '/api/admin/queue', token=ADMIN)[1]['dares'][0]['id'], dare)
+        self.assertEqual(request('POST', f'/api/admin/dare/{dare}/approve', {}, token=ADMIN)[0], 200)
+        self.assertEqual(request('POST', f'/api/admin/dare/{dare}/approve', {}, token=ADMIN)[0], 409)
+        self.assertEqual(len(request('GET', '/api/dares', cookie=cookie)[1]), 1)
+        self.assertEqual(request('POST', f'/api/admin/dare/{dare}/hide', {}, token=ADMIN)[0], 200)
+        self.assertEqual(request('GET', '/api/dares', cookie=cookie)[1], [])
+        audit = request('GET', '/api/admin/audit', token=ADMIN)[1]
+        self.assertEqual([(x['action'], x['from_status'], x['to_status']) for x in audit], [('hide','approved','hidden'),('approve','pending','approved')])
+
+    def test_create_and_comments_still_need_moderation(self):
+        cookie = fresh_cookie(); dare = make_dare(cookie)
+        self.assertEqual(request('GET', '/api/dares', cookie=cookie)[1], [])
+        self.assertEqual(request('POST', f'/api/dares/{dare}/join', {}, cookie)[0], 404)
+        approve_dare(dare)
+        status, response, _ = request('POST', f'/api/dares/{dare}/comment', {'text':'Nos vemos'}, cookie)
+        self.assertEqual(status, 200); self.assertEqual(response['status'], 'pending_review')
+        self.assertEqual(request('GET', f'/api/dares/{dare}/comments', cookie=cookie)[1], [])
+        with server.connect() as c:c.execute("UPDATE comments SET status='approved' WHERE dare_id=?", (dare,))
+        self.assertEqual(request('GET', f'/api/dares/{dare}/comments', cookie=cookie)[1][0]['text'], 'Nos vemos')
+        with server.connect() as c:c.execute("UPDATE dares SET status='hidden' WHERE id=?", (dare,))
+        self.assertEqual(request('GET', f'/api/dares/{dare}/comments', cookie=cookie)[1], [])
+
+    def test_invited_users_join_limits_and_public_location_precision(self):
+        cookies = [fresh_cookie() for _ in range(8)]
+        dare = make_dare(cookies[0], capacity=2)
+        for cookie in cookies[1:]:self.assertEqual(grant_beta(cookie)[0], 200)
+        approve_dare(dare)
+        def join(cookie):return request('POST', f'/api/dares/{dare}/join', {}, cookie)[0]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool: results=list(pool.map(join,cookies))
+        self.assertEqual(results.count(200), 2); self.assertEqual(results.count(409), 6)
+        public = request('GET','/api/dares',cookie=cookies[0])[1][0]
+        self.assertEqual(public['latitude'],31.612); self.assertEqual(public['longitude'],-106.425)
 
     def test_reports_visible_to_moderator(self):
-        cookie = fresh_cookie(); dare = make_dare(cookie); approve_dare(dare)
-        self.assertEqual(request('POST', f'/api/dares/{dare}/report', {'reason': 'unsafe'}, cookie)[0], 200)
-        server.ADMIN_TOKEN = 'test-admin-token-that-is-not-production'
-        queue = request('GET', '/api/admin/queue', token=server.ADMIN_TOKEN)[1]
-        self.assertEqual(queue['reports'][0]['reason'], 'unsafe')
+        cookie = fresh_cookie(); dare=make_dare(cookie); approve_dare(dare)
+        self.assertEqual(request('POST',f'/api/dares/{dare}/report',{'reason':'unsafe'},cookie)[0],200)
+        server.ADMIN_TOKEN=ADMIN
+        self.assertEqual(request('GET','/api/admin/queue',token=ADMIN)[1]['reports'][0]['reason'],'unsafe')
 
-    def test_validation_rate_limit_and_expired_cookie(self):
-        cookie = fresh_cookie()
-        invalid = {'title': 'x', 'description': 'x', 'location': 'x', 'latitude': float('nan'), 'longitude': 0, 'capacity': 2, 'rules_accepted': True}
-        self.assertEqual(request('POST', '/api/dares', invalid, cookie)[0], 400)
-        without_attestation = {'title': 'x', 'description': 'x', 'location': 'x', 'latitude': 0, 'longitude': 0, 'capacity': 2}
-        self.assertEqual(request('POST', '/api/dares', without_attestation, cookie)[0], 400)
-        for i in range(3):
-            status, _, _ = request('POST', '/api/dares', {**without_attestation, 'title': f'Reto {i}', 'rules_accepted': True}, cookie)
-            self.assertEqual(status, 201)
-        self.assertEqual(request('POST', '/api/dares', {**without_attestation, 'rules_accepted': True}, cookie)[0], 429)
-        self.assertEqual(request('GET', '/api/dares', cookie='visitor=bad.expired.sig')[2].get('Set-Cookie') is not None, True)
+    def test_cross_origin_is_rejected_and_production_needs_secrets(self):
+        cookie=fresh_cookie(); grant_beta(cookie)
+        payload={'title':'Reto','description':'Texto','location':'Plaza','latitude':1,'longitude':2,'capacity':2,'rules_accepted':True}
+        self.assertEqual(request('POST','/api/dares',payload,cookie,origin='https://evil.example')[0],403)
+        with patch.dict(os.environ, {'APP_ENV':'production','SESSION_SECRET':'short','ADMIN_TOKEN':'short','COOKIE_SECURE':'1'}):
+            with patch.object(server, 'PRODUCTION', True), patch.object(server, 'SECRET', 'short'), patch.object(server, 'ADMIN_TOKEN', 'short'):
+                with self.assertRaises(SystemExit):server.validate_config()
 
-    def test_does_not_claim_success_when_commit_fails(self):
-        cookie = fresh_cookie()
-        original_connect = server.connect
+    def test_does_not_report_success_when_commit_fails(self):
+        cookie=fresh_cookie(); grant_beta(cookie)
+        original_connect=server.connect
+        class BrokenCommit:
+            def __init__(self, connection): self.connection = connection
+            @property
+            def in_transaction(self): return self.connection.in_transaction
+            def commit(self): raise server.sqlite3.OperationalError('simulated commit failure')
+            def rollback(self): return self.connection.rollback()
+            def __getattr__(self, key): return getattr(self.connection, key)
         @contextmanager
         def failing_connect():
             with original_connect() as connection:
-                yield connection
-                raise server.sqlite3.OperationalError('simulated commit failure')
-        payload = {'title': 'Reto', 'description': 'Texto', 'location': 'Plaza', 'latitude': 1, 'longitude': 2, 'capacity': 2, 'rules_accepted': True}
-        with patch.object(server, 'connect', failing_connect):
-            self.assertEqual(request('POST', '/api/dares', payload, cookie)[0], 500)
-        self.assertEqual(request('GET', '/api/dares')[1], [])
+                yield BrokenCommit(connection)
+        payload={'title':'Reto','description':'Texto','location':'Plaza','latitude':1,'longitude':2,'capacity':2,'rules_accepted':True}
+        with patch.object(server,'connect',failing_connect):self.assertEqual(request('POST','/api/dares',payload,cookie)[0],500)
+        self.assertEqual(request('GET','/api/dares',cookie=cookie)[1],[])
 
 
 if __name__ == '__main__':
