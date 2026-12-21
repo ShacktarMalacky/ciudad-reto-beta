@@ -29,6 +29,8 @@ MAX_IMAGE_BYTES = 4 * 1024 * 1024
 MAX_IMAGE_PIXELS = 12_000_000
 MAX_IMAGE_SIDE = 4000
 MAX_IMAGES_PER_DARE = 3
+MAX_MEDIA_STORAGE_BYTES = int(os.getenv('MAX_MEDIA_STORAGE_BYTES', str(256 * 1024 * 1024)))
+MAX_MEDIA_PER_VISITOR_BYTES = int(os.getenv('MAX_MEDIA_PER_VISITOR_BYTES', str(32 * 1024 * 1024)))
 MAX_IMAGE_REQUEST = ((MAX_IMAGE_BYTES + 2) // 3) * 4 + 4096
 RATE_LIMITS = {'create': (3, 3600), 'join': (10, 3600), 'comment': (10, 3600), 'report': (5, 3600), 'invite_redeem': (5, 3600), 'image_upload': (5, 3600)}
 MEDIA_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -426,7 +428,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(404, {'error': 'Not found'})
             table = {'dare': 'dares', 'comment': 'comments', 'report': 'reports', 'media': 'media'}[kind]
             old_status, new_status = transitions[kind][action]
-            remove_file = None
+            remove_files = []
             with connect() as c:
                 c.execute('BEGIN IMMEDIATE')
                 current = c.execute(f'SELECT status FROM {table} WHERE id=?', (object_id,)).fetchone()
@@ -439,10 +441,21 @@ class Handler(BaseHTTPRequestHandler):
                   VALUES(?,?,?,?,?,'admin',?)''', (kind, object_id, action, old_status, new_status, int(time.time())))
                 if kind == 'media' and action in ('reject', 'hide'):
                     file_row = c.execute('SELECT file_key FROM media WHERE id=?', (object_id,)).fetchone()
-                    remove_file = file_row['file_key'] if file_row else None
-            if remove_file:
+                    if file_row:
+                        remove_files.append(file_row['file_key'])
+                elif kind == 'dare' and action in ('reject', 'hide'):
+                    media_rows = c.execute("SELECT id,file_key,status FROM media WHERE dare_id=? AND status IN ('pending','approved')", (object_id,)).fetchall()
+                    media_status = 'rejected' if action == 'reject' else 'hidden'
+                    media_action = 'parent_rejected' if action == 'reject' else 'parent_hidden'
+                    for media_row in media_rows:
+                        c.execute('UPDATE media SET status=? WHERE id=?', (media_status, media_row['id']))
+                        c.execute('''INSERT INTO moderation_audit(object_type,object_id,action,from_status,to_status,actor,created)
+                          VALUES('media',?,?,?,?,'admin',?)''',
+                                  (media_row['id'], media_action, media_row['status'], media_status, int(time.time())))
+                        remove_files.append(media_row['file_key'])
+            for file_key in remove_files:
                 try:
-                    media_path(remove_file).unlink(missing_ok=True)
+                    media_path(file_key).unlink(missing_ok=True)
                 except OSError:
                     pass
             return self.send(200, {'ok': True, 'status': new_status})
@@ -496,6 +509,12 @@ class Handler(BaseHTTPRequestHandler):
                         normalized, width, height = normalize_image(payload.get('image'))
                     except ValueError as error:
                         return self.send(400, {'error': str(error)}, cookie=cookie)
+                    global_bytes = c.execute("SELECT COALESCE(SUM(bytes),0) FROM media WHERE status IN ('pending','approved')").fetchone()[0]
+                    owner_bytes = c.execute("SELECT COALESCE(SUM(bytes),0) FROM media WHERE uid=? AND status IN ('pending','approved')", (uid,)).fetchone()[0]
+                    if global_bytes + len(normalized) > MAX_MEDIA_STORAGE_BYTES:
+                        return self.send(507, {'error': 'Pilot image storage is full'}, cookie=cookie)
+                    if owner_bytes + len(normalized) > MAX_MEDIA_PER_VISITOR_BYTES:
+                        return self.send(413, {'error': 'This visitor has reached the image storage limit'}, cookie=cookie)
                     file_key = secrets.token_hex(16) + '.webp'
                     target = media_path(file_key)
                     with target.open('xb') as stream:

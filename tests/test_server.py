@@ -259,11 +259,38 @@ class ServerTest(unittest.TestCase):
         listing = request('GET', '/api/dares', cookie=cookie)[1]
         self.assertEqual(listing[0]['images'][0]['id'], result['id'])
         self.assertEqual(listing[0]['images'][0]['alt_text'], payload['alt_text'])
-        self.assertEqual(request('POST', f'/api/admin/dare/{dare}/hide', {}, token=ADMIN)[0], 200)
-        self.assertEqual(request('GET', f"/media/{result['id']}")[0], 404)
         with server.connect() as c:file_key=c.execute('SELECT file_key FROM media WHERE id=?',(result['id'],)).fetchone()['file_key']
         self.assertEqual(request('POST', f'/api/admin/media/{result["id"]}/hide', {}, token=ADMIN)[0], 200)
         self.assertFalse(server.media_path(file_key).exists())
+        self.assertEqual(request('GET', f"/media/{result['id']}")[0], 404)
+
+    def test_image_storage_quotas_are_enforced_atomically(self):
+        cookie=fresh_cookie(); dare=make_dare(cookie)
+        payload={'image':image_payload(),'alt_text':'Foto de prueba','photo_rules_accepted':True}
+        with patch.object(server,'MAX_MEDIA_PER_VISITOR_BYTES',1):
+            self.assertEqual(request('POST',f'/api/dares/{dare}/media',payload,cookie)[0],413)
+        with patch.object(server,'MAX_MEDIA_STORAGE_BYTES',1):
+            self.assertEqual(request('POST',f'/api/dares/{dare}/media',payload,cookie)[0],507)
+        with server.connect() as c:
+            self.assertEqual(c.execute('SELECT count(*) FROM media').fetchone()[0],0)
+
+    def test_hiding_or_rejecting_challenge_removes_all_attached_media(self):
+        cookie=fresh_cookie(); dare=make_dare(cookie)
+        payload={'image':image_payload(),'alt_text':'Foto del reto','photo_rules_accepted':True}
+        status,image,_=request('POST',f'/api/dares/{dare}/media',payload,cookie)
+        self.assertEqual(status,201)
+        server.ADMIN_TOKEN=ADMIN
+        self.assertEqual(request('POST',f'/api/admin/dare/{dare}/approve',{},token=ADMIN)[0],200)
+        with server.connect() as c:
+            row=c.execute('SELECT file_key FROM media WHERE id=?',(image['id'],)).fetchone()
+            file_path=server.media_path(row['file_key'])
+        self.assertTrue(file_path.exists())
+        self.assertEqual(request('POST',f'/api/admin/dare/{dare}/hide',{},token=ADMIN)[0],200)
+        self.assertFalse(file_path.exists())
+        with server.connect() as c:
+            status=c.execute('SELECT status FROM media WHERE id=?',(image['id'],)).fetchone()['status']
+            action=c.execute("SELECT action FROM moderation_audit WHERE object_type='media' AND object_id=? ORDER BY id DESC",(image['id'],)).fetchone()['action']
+        self.assertEqual(status,'hidden'); self.assertEqual(action,'parent_hidden')
 
     def test_image_upload_owner_type_limits_and_rejection_cleanup(self):
         owner, other = fresh_cookie(), fresh_cookie()
