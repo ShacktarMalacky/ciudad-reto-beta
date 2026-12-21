@@ -57,6 +57,7 @@ class HttpIntegrationTest(unittest.TestCase):
             conn.execute('DELETE FROM comments')
             conn.execute('DELETE FROM participants')
             conn.execute('DELETE FROM reports')
+            conn.execute('DELETE FROM media')
             conn.execute('DELETE FROM moderation_audit')
             conn.execute('DELETE FROM beta_grants')
             conn.execute('DELETE FROM beta_invites')
