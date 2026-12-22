@@ -105,7 +105,7 @@ class MobileInviteFlowTest(unittest.TestCase):
         self.assertTrue(page.get_by_role('button', name='Entrar a la beta').is_visible())
         page.locator('#invite-code').fill('codigo-de-prueba')
         page.get_by_role('button', name='Entrar a la beta').click()
-        page.wait_for_function("document.querySelector('#invite-error').textContent.trim().length > 0")
+        page.locator("#invite-error:not(:empty)").wait_for()
         dimensions = page.evaluate('''() => ({
             viewport: document.documentElement.clientWidth,
             page: document.documentElement.scrollWidth,
