@@ -1,0 +1,131 @@
+"""Mobile browser smoke tests for the closed invitation flow.
+
+Requires Playwright and its Chromium browser; CI installs both explicitly.
+"""
+import importlib.util
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from urllib.error import URLError
+from urllib.request import urlopen
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+@unittest.skipUnless(importlib.util.find_spec('playwright'), 'Playwright is not installed')
+class MobileInviteFlowTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        from playwright.sync_api import sync_playwright
+
+        cls.temp_dir = tempfile.TemporaryDirectory(prefix='ciudad-reto-mobile-')
+        data_dir = Path(cls.temp_dir.name)
+        with socket.socket() as sock:
+            sock.bind(('127.0.0.1', 0))
+            cls.port = sock.getsockname()[1]
+        cls.base_url = f'http://127.0.0.1:{cls.port}'
+        env = os.environ.copy()
+        env.update({
+            'PORT': str(cls.port),
+            'DATABASE_PATH': str(data_dir / 'test.db'),
+            'MEDIA_DIR': str(data_dir / 'media'),
+            'SESSION_SECRET': 'browser-test-session-secret-not-production',
+            'ADMIN_TOKEN': 'browser-test-admin-token-not-production',
+        })
+        cls.server = subprocess.Popen(
+            [sys.executable, str(ROOT / 'server.py')],
+            cwd=ROOT,
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        for _ in range(100):
+            if cls.server.poll() is not None:
+                if os.getenv('CI'):
+                    raise RuntimeError('Ciudad Reto server exited before becoming ready')
+                cls.temp_dir.cleanup()
+                raise unittest.SkipTest('Loopback HTTP is unavailable in this environment')
+            try:
+                with urlopen(cls.base_url, timeout=0.2) as response:
+                    if response.status == 200:
+                        break
+            except (OSError, URLError):
+                time.sleep(0.1)
+        else:
+            cls.server.terminate()
+            if os.getenv('CI'):
+                raise RuntimeError('Ciudad Reto server did not become ready')
+            cls.server.wait(timeout=5)
+            cls.temp_dir.cleanup()
+            raise unittest.SkipTest('Loopback HTTP is unavailable in this environment')
+
+        cls.playwright = sync_playwright().start()
+        try:
+            cls.browser = cls.playwright.chromium.launch()
+        except Exception as error:
+            if os.getenv('CI'):
+                raise
+            cls.server.terminate()
+            cls.server.wait(timeout=5)
+            cls.playwright.stop()
+            cls.temp_dir.cleanup()
+            raise unittest.SkipTest(f'Chromium is not installed locally: {error}') from error
+
+    @classmethod
+    def tearDownClass(cls):
+        browser = getattr(cls, 'browser', None)
+        if browser:
+            browser.close()
+        playwright = getattr(cls, 'playwright', None)
+        if playwright:
+            playwright.stop()
+        server = getattr(cls, 'server', None)
+        if server and server.poll() is None:
+            server.terminate()
+            try:
+                server.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                server.kill()
+        temp_dir = getattr(cls, 'temp_dir', None)
+        if temp_dir:
+            temp_dir.cleanup()
+
+    def assert_invite_flow_fits_viewport(self, width, height):
+        context = self.browser.new_context(viewport={'width': width, 'height': height}, is_mobile=True)
+        page = context.new_page()
+        page.route('https://unpkg.com/**', lambda route: route.fulfill(status=200, body=''))
+        page.goto(self.base_url, wait_until='domcontentloaded')
+        page.wait_for_selector('#invite-form', state='visible')
+        self.assertTrue(page.locator('#invite-code').is_visible())
+        self.assertTrue(page.get_by_role('button', name='Entrar a la beta').is_visible())
+        page.locator('#invite-code').fill('codigo-de-prueba')
+        page.get_by_role('button', name='Entrar a la beta').click()
+        page.locator("#invite-error:not(:empty)").wait_for()
+        dimensions = page.evaluate('''() => ({
+            viewport: document.documentElement.clientWidth,
+            page: document.documentElement.scrollWidth,
+            panel: document.querySelector('#panel').getBoundingClientRect().width,
+            panelRight: document.querySelector('#panel').getBoundingClientRect().right
+        })''')
+        self.assertLessEqual(dimensions['page'], dimensions['viewport'], dimensions)
+        self.assertLessEqual(dimensions['panelRight'], dimensions['viewport'], dimensions)
+        self.assertTrue(page.locator('#invite-error').is_visible())
+        context.close()
+
+    def test_invitation_screen_and_error_fit_small_phone(self):
+        self.assert_invite_flow_fits_viewport(320, 640)
+
+    def test_invitation_screen_and_error_fit_standard_phone(self):
+        self.assert_invite_flow_fits_viewport(360, 800)
+
+    def test_invitation_screen_and_error_fit_large_phone(self):
+        self.assert_invite_flow_fits_viewport(390, 844)
+
+
+if __name__ == '__main__':
+    unittest.main()

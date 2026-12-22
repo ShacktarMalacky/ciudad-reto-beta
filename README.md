@@ -13,23 +13,24 @@ Aplicación propia inspirada en el patrón de retos sobre un mapa. No usa Dareci
 - Fotos rasterizadas JPEG/PNG/WebP de máximo 4 MB, tres por reto; además, 256 MB de almacenamiento total y 32 MB por navegador para este piloto. Se convierten a WebP y se eliminan metadatos como EXIF. No se aceptan SVG ni videos. Se requiere describir la foto y confirmar que no es explícita ni revela datos privados.
 - Fotos rechazadas/retiradas se eliminan del almacenamiento; al rechazar u ocultar el reto se retiran también todos sus archivos. Las pendientes solo las puede revisar el administrador mediante API protegida. No hay un detector automático de desnudez o contenido explícito.
 - Revisión manual autenticada mediante `ADMIN_TOKEN`; no se devuelve el secreto a la app pública.
-- **21 pruebas automatizadas:** 18 de manejadores simulados y tres de integración HTTP real. En este contenedor se pueden ejecutar las simuladas; las HTTP reales requieren loopback y CI las ejecuta en GitHub. No equivalen a prueba visual en móvil ni auditoría de seguridad.
+- **24 pruebas automatizadas:** 18 de manejadores simulados, tres de integración HTTP real y tres de navegador para el flujo de invitación en anchos móviles. El smoke test móvil valida la pantalla de beta cerrada y el rechazo de un código inválido; no cubre visualmente todo el juego ni sustituye pruebas en dispositivos reales o una auditoría de seguridad. CI instala Chromium y ejecuta las pruebas HTTP y móviles.
 
 ## Límite importante
 Esto **todavía no es una beta pública segura**. El acceso por invitación no verifica identidad; los límites por navegador se evaden creando otra sesión. No hay panel web de moderación ni detector automático de contenido explícito: una persona debe revisar cada archivo antes de aprobarlo. No hay apelaciones, pruebas visuales de navegador, políticas legales revisadas, alertas ni restauración de respaldos ensayada. El almacenamiento de archivos del piloto debe ser persistente y privado. No se admiten videos, pagos ni recompensas. Úsalo solo como piloto pequeño bajo supervisión manual; no lo anuncies al público.
 
 ## Ejecutar y probar
-Requiere Python 3.10+ y Pillow para validar, normalizar y limpiar metadatos de imágenes. Instala con `python3 -m pip install -r requirements.txt`.
+Requiere Python 3.10+ y Pillow para validar, normalizar y limpiar metadatos de imágenes. Para ejecutar también las pruebas de navegador, instala las dependencias de prueba y Chromium.
 
     cd projects/ciudad-retos
     export SESSION_SECRET="$(python3 -c 'import secrets; print(secrets.token_urlsafe(48))')"
     export ADMIN_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(48))')"
-    python3 -m pip install -r requirements.txt
+    python3 -m pip install -r requirements.txt -r requirements-test.txt
+    python3 -m playwright install chromium
     python3 -m unittest discover -s tests -v
     python3 server.py
 
 El servidor queda cerrado al tráfico de la app hasta canjear un código. Para emitirlo, manda `POST /api/admin/invites` con encabezados `Origin: http://localhost:8000`, `Content-Type: application/json` y `Authorization: Bearer $ADMIN_TOKEN`; copia el código de la respuesta una sola vez y envíalo por un canal privado.
-Abrir `http://localhost:8000`. El mapa carga Leaflet y teselas en línea desde sus proveedores, no es modo sin conexión. Las peticiones POST requieren origen del mismo sitio y JSON. El conjunto automatizado prueba la app por manejadores y por HTTP real, pero no prueba renderizado visual ni comportamiento en navegadores móviles.
+Abrir `http://localhost:8000`. El mapa carga Leaflet y teselas en línea desde sus proveedores, no es modo sin conexión. Las peticiones POST requieren origen del mismo sitio y JSON. El conjunto automatizado prueba manejadores, HTTP real y el flujo de invitación en tres anchos móviles mediante Chromium; no sustituye una revisión visual manual en teléfonos.
 
 ## Preparar un despliegue de beta
 1. No uses el filesystem efímero ni la instancia Free para guardar datos de usuarios. Render documenta que Free pierde archivos locales al reiniciar o dormir; su Postgres Free vence a los 30 días y no incluye backups. Revisa planes/costos actuales antes de crear el servicio.
