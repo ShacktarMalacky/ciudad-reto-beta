@@ -4,6 +4,7 @@ Requires Playwright and its Chromium browser; CI installs both explicitly.
 """
 import importlib.util
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -159,6 +160,16 @@ class MobileInviteFlowTest(unittest.TestCase):
           return {map:() => map, control:{zoom:() => layer}, tileLayer:() => layer,
             layerGroup:() => layer, divIcon:() => ({}), marker:() => layer};
         })();'''
+        def serve_page_without_integrity(route):
+            # The Leaflet requests below are deterministic test stubs, not the
+            # upstream assets, so remove their production SRI hashes on this
+            # isolated test page before Chromium validates the responses.
+            response = route.fetch()
+            html = response.text()
+            html = re.sub(r' integrity="sha256-[^"]+"', '', html)
+            route.fulfill(response=response, body=html)
+
+        page.route(f'{self.base_url}/', serve_page_without_integrity)
         page.route('https://unpkg.com/leaflet@*/dist/leaflet.js',
                    lambda route: route.fulfill(status=200, content_type='application/javascript', body=leaflet_stub))
         page.route('https://unpkg.com/leaflet@*/dist/leaflet.css',
