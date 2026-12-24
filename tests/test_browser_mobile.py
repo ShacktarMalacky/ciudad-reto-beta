@@ -4,6 +4,7 @@ Requires Playwright and its Chromium browser; CI installs both explicitly.
 """
 import importlib.util
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -125,6 +126,78 @@ class MobileInviteFlowTest(unittest.TestCase):
 
     def test_invitation_screen_and_error_fit_large_phone(self):
         self.assert_invite_flow_fits_viewport(390, 844)
+
+    def test_invited_user_can_submit_challenge_but_it_stays_pending(self):
+        from urllib.request import Request
+        import json
+
+        admin_token = 'browser-test-admin-token-not-production'
+
+        def api_request(path, data=None, headers=None):
+            request_headers = {'Content-Type': 'application/json'}
+            request_headers.update(headers or {})
+            request = Request(
+                self.base_url + path,
+                data=json.dumps(data).encode() if data is not None else None,
+                headers=request_headers,
+                method='POST' if data is not None else 'GET',
+            )
+            with urlopen(request, timeout=5) as response:
+                return response.status, json.loads(response.read())
+
+        status, invite = api_request(
+            '/api/admin/invites',
+            {},
+            {'Origin': self.base_url, 'Authorization': f'Bearer {admin_token}'},
+        )
+        self.assertEqual(status, 201)
+
+        context = self.browser.new_context(viewport={'width': 360, 'height': 800}, is_mobile=True)
+        page = context.new_page()
+        leaflet_stub = '''window.L = (() => {
+          const layer = {addTo() { return this; }, clearLayers() {}, on() { return this; }};
+          const map = {setView() { return this; }, on() {}, getCenter() { return {lat:31.6904,lng:-106.4245}; }};
+          return {map:() => map, control:{zoom:() => layer}, tileLayer:() => layer,
+            layerGroup:() => layer, divIcon:() => ({}), marker:() => layer};
+        })();'''
+        def serve_page_without_integrity(route):
+            # The Leaflet requests below are deterministic test stubs, not the
+            # upstream assets, so remove their production SRI hashes on this
+            # isolated test page before Chromium validates the responses.
+            response = route.fetch()
+            html = response.text()
+            html = re.sub(r' integrity="sha256-[^"]+"', '', html)
+            route.fulfill(response=response, body=html)
+
+        page.route(f'{self.base_url}/', serve_page_without_integrity)
+        page.route('https://unpkg.com/leaflet@*/dist/leaflet.js',
+                   lambda route: route.fulfill(status=200, content_type='application/javascript', body=leaflet_stub))
+        page.route('https://unpkg.com/leaflet@*/dist/leaflet.css',
+                   lambda route: route.fulfill(status=200, content_type='text/css', body=''))
+        page.goto(self.base_url, wait_until='domcontentloaded')
+        page.wait_for_selector('#invite-form', state='visible')
+        page.locator('#invite-code').fill(invite['code'])
+        page.get_by_role('button', name='Entrar a la beta').click()
+        page.wait_for_selector('#create', state='visible')
+        page.get_by_role('button', name='+ Crear reto').click()
+        page.locator('#title').fill('Reto de prueba del flujo cerrado')
+        page.locator('#description').fill('Prueba automatizada; no se muestra al público sin moderación.')
+        page.locator('#location').fill('Parque de prueba')
+        page.locator('#capacity').fill('4')
+        page.locator('#safety-rules').check()
+        page.locator('#form button.primary').click()
+        page.get_by_text('El reto quedó pendiente', exact=False).wait_for()
+
+        cookies = context.cookies(self.base_url)
+        cookie_header = '; '.join(f"{cookie['name']}={cookie['value']}" for cookie in cookies)
+        status, public_dares = api_request('/api/dares', headers={'Cookie': cookie_header})
+        self.assertEqual(status, 200)
+        self.assertFalse(any(dare['title'] == 'Reto de prueba del flujo cerrado' for dare in public_dares))
+
+        status, queue = api_request('/api/admin/queue', headers={'Authorization': f'Bearer {admin_token}'})
+        self.assertEqual(status, 200)
+        self.assertTrue(any(dare['title'] == 'Reto de prueba del flujo cerrado' for dare in queue['dares']))
+        context.close()
 
 
 if __name__ == '__main__':
