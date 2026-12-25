@@ -12,7 +12,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 from urllib.request import urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -142,8 +142,22 @@ class MobileInviteFlowTest(unittest.TestCase):
                 headers=request_headers,
                 method='POST' if data is not None else 'GET',
             )
-            with urlopen(request, timeout=5) as response:
-                return response.status, json.loads(response.read())
+            try:
+                with urlopen(request, timeout=5) as response:
+                    return response.status, json.loads(response.read())
+            except HTTPError as error:
+                return error.code, json.loads(error.read())
+        from urllib.error import HTTPError
+
+        def moderate(path):
+            return api_request(
+                path,
+                {},
+                {'Origin': self.base_url, 'Authorization': f'Bearer {admin_token}'},
+            )
+
+        def visitor_dares(cookie_header):
+            return api_request('/api/dares', headers={'Cookie': cookie_header})
 
         status, invite = api_request(
             '/api/admin/invites',
@@ -190,13 +204,31 @@ class MobileInviteFlowTest(unittest.TestCase):
 
         cookies = context.cookies(self.base_url)
         cookie_header = '; '.join(f"{cookie['name']}={cookie['value']}" for cookie in cookies)
-        status, public_dares = api_request('/api/dares', headers={'Cookie': cookie_header})
+        challenge_title = 'Reto de prueba del flujo cerrado'
+        status, public_dares = visitor_dares(cookie_header)
         self.assertEqual(status, 200)
-        self.assertFalse(any(dare['title'] == 'Reto de prueba del flujo cerrado' for dare in public_dares))
+        self.assertFalse(any(dare['title'] == challenge_title for dare in public_dares))
 
         status, queue = api_request('/api/admin/queue', headers={'Authorization': f'Bearer {admin_token}'})
         self.assertEqual(status, 200)
-        self.assertTrue(any(dare['title'] == 'Reto de prueba del flujo cerrado' for dare in queue['dares']))
+        pending = next((dare for dare in queue['dares'] if dare['title'] == challenge_title), None)
+        self.assertIsNotNone(pending, 'Submitted challenge must be available to moderation')
+
+        # A visitor cannot approve moderation actions.
+        status, _ = api_request(
+            f"/api/admin/dare/{pending['id']}/approve",
+            {},
+            {'Origin': self.base_url},
+        )
+        self.assertEqual(status, 401)
+
+        # Only the administrator can approve; afterward the public API exposes it.
+        status, result = moderate(f"/api/admin/dare/{pending['id']}/approve")
+        self.assertEqual(status, 200)
+        self.assertEqual(result.get('status'), 'approved')
+        status, public_dares = visitor_dares(cookie_header)
+        self.assertEqual(status, 200)
+        self.assertTrue(any(dare['title'] == challenge_title for dare in public_dares))
         context.close()
 
 
